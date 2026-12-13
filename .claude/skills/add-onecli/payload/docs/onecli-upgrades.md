@@ -184,7 +184,7 @@ Back up first, as in [step 3](#step-3-back-up) of section 2 (on OneCLI 3 the sam
 curl --proto '=https' -fsSL https://onecli.sh/install | ONECLI_VERSION=<onecli-gateway pin from .claude/skills/add-onecli/versions.json> sh
 ```
 
-The installer keeps `~/.onecli/.env` and the volumes, downloads the compose file of that version, and runs its database migrations before the API starts. It must end with `OneCLI is running!`. Save the pin in `~/.onecli/.env` as in step 4, item 5 of section 2, then run `pnpm exec tsx .claude/skills/add-onecli/scripts/setup.ts` and restart NanoClaw.
+The installer keeps `~/.onecli/.env` and the volumes, downloads its current compose file (the same file whatever version you pin) with that version's images, and runs the database migrations before the API starts. It must end with `OneCLI is running!`. Save the pin in `~/.onecli/.env` as in step 4, item 5 of section 2, then run `pnpm exec tsx .claude/skills/add-onecli/scripts/setup.ts` and restart NanoClaw.
 
 To roll back, follow [Rolling back](#rolling-back) with `OLD` set to the 3.x version you upgraded from. Pinning the old version alone is not enough: a newer OneCLI can change the database and its compose file, and only the backup undoes that.
 
