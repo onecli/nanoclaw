@@ -141,8 +141,8 @@ export function createOneCliCredentialConnection(
     }
     return findOneCliCredential(services, expected)?.id ?? null;
   };
-  const current = async (existingId: string | null): Promise<ServiceView | null> => {
-    const found = findOneCliCredential(await list(), expected);
+  const current = async (existingId: string | null, services?: ServiceView[]): Promise<ServiceView | null> => {
+    const found = findOneCliCredential(services ?? (await list()), expected);
     if ((found?.id ?? null) !== existingId) {
       throw new Error(`The ${descriptor.name} vault entry changed during setup. Check OneCLI and retry.`);
     }
@@ -176,9 +176,11 @@ export function createOneCliCredentialConnection(
     },
     async save(value, existingId) {
       if (!value.trim()) throw new Error(`Cannot save an empty ${descriptor.name} credential.`);
-      const found = await current(existingId);
+      // One read for both checks, so they see the same vault.
+      const services = await list();
+      const found = await current(existingId, services);
       // A move that failed half way left its copy: it is this setup's, and in the way.
-      const leftover = namedService(await list(), `${descriptor.name} (moving)`);
+      const leftover = namedService(services, `${descriptor.name} (moving)`);
       if (leftover) await guard(() => vault().client.services.delete(leftover.id));
       if (found && moveFrom) {
         // Two services cannot share a name: the new one takes a temporary
