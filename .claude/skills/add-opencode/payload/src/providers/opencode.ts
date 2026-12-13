@@ -6,7 +6,7 @@
  * OPENCODE_* env vars tell the CLI which provider/model to use at runtime
  * (read on the host, injected into the container). NO_PROXY / no_proxy are
  * merged with host values so the in-container OpenCode client can talk to
- * 127.0.0.1 even when HTTPS_PROXY is set by OneCLI.
+ * 127.0.0.1 even when HTTPS_PROXY is set by the gateway.
  */
 import fs from 'fs';
 import path from 'path';

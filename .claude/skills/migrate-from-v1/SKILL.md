@@ -155,7 +155,7 @@ For each group, check:
 
 1. If `container.json` exists, read it and verify the `additionalMounts` host paths are still valid on this machine. Flag any that don't exist.
 2. If `.v1-container-config.json` exists (parse failure fallback), read it, discuss with the user, and write a proper `container.json`. Then delete the sidecar.
-3. Check for `env` or `packages` fields — `env` may overlap with OneCLI vault, `packages` (apt/npm) are portable.
+3. Check for `env` or `packages` fields — `env` may hold keys that belong in the OneCLI vault (save them with `.claude/skills/add-onecli/scripts/onecli.ts`, never in env), `packages` (apt/npm) are portable.
 
 ## Phase 4: Fork customizations
 

@@ -3,7 +3,7 @@
 This skill copies a small, fixed set of files into the project tree. Removal
 deletes exactly those. It does **not** undo the migration itself — the agents,
 messaging groups, wirings, roles, `.env` channel tokens, and OneCLI vault
-secrets the migration created are your live NanoClaw install, not skill files.
+keys the migration created are your live NanoClaw install, not skill files.
 Undoing those is a separate decision (see the last section).
 
 Idempotent: every step skips cleanly if the file is already gone.
@@ -81,6 +81,7 @@ ncl roles list
 
 Then delete what the migration added with the matching `ncl ... delete` /
 `ncl roles revoke` / `ncl members remove` verbs. Remove migrated channel tokens
-from `.env`, and remove vault secrets with `onecli secrets delete` (list them
-with `onecli secrets list`). There is no automatic rollback — delete only the
+from `.env`, and remove the vault keys it saved with
+`pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services delete <service-id>`
+(list them with `... onecli.ts vaults services list`). There is no automatic rollback: delete only the
 entities you recognize as migration output.

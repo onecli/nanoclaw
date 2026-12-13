@@ -66,7 +66,7 @@ describe('buildOpenCodeConfig provider transport', () => {
     expect(config.model).toBe('openai/legacy-model');
   });
 
-  it('native cloud providers receive the OneCLI placeholder without an endpoint override', () => {
+  it('native cloud providers receive the gateway placeholder without an endpoint override', () => {
     process.env.OPENCODE_PROVIDER = 'anthropic';
     process.env.OPENCODE_MODEL = 'anthropic/claude-sonnet-4-6';
     delete process.env.ANTHROPIC_BASE_URL;

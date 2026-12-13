@@ -78,9 +78,9 @@ Tasks can exist before a session is awake — the host sweep creates/wakes the c
 
 **v1:** `.env` — plain environment variables. `DISCORD_BOT_TOKEN`, `ANTHROPIC_API_KEY`, etc. The host read them directly and passed them in to any code that needed them.
 
-**v2:** OneCLI Agent Vault. A separate local service at `http://127.0.0.1:10254` holds secrets. Agents are *scoped* to specific secrets and the vault injects them into approved API requests as they leave the container. The container never sees the raw secret value.
+**v2:** a credential gateway, by default OneCLI 3. A separate local service holds keys in a vault (dashboard on `http://127.0.0.1:10254`, gateway on 10255, API on 10256). Each agent group has its own OneCLI agent session, and the gateway injects the session's keys into approved API requests as they leave the container. The container never sees the raw key.
 
-Note: an agent group's OneCLI agent receives only the secrets attached to it. NanoClaw attaches the group's model credential on each spawn; any other secret is attached to chosen groups by the skill that adds it (`onecli agents grants attach-secret`); see `/add-onecli`.
+Note: an agent group's session holds only the services given to it. NanoClaw gives each session its provider's model key on spawn; any other key or app is given to chosen groups by the skill that adds it (`.claude/skills/add-onecli/scripts/grant.ts`); see `/add-onecli`.
 
 **What the automated migration does:** copies every v1 `.env` key verbatim into v2 `.env`, never overwriting existing v2 keys. Migrating credentials into the vault is a separate step owned by the gateway's own `/add-<gateway>` skill, which knows how to pull from `.env`.
 

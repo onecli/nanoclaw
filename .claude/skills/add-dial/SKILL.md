@@ -379,9 +379,9 @@ Install the Dial tool now?
 ```
 
 If yes, apply the `/add-dial-tool` skill now, as its own document describes. It
-asks which agents may use Dial (and attaches the account's key in OneCLI to
+asks which agents may use Dial (and grants the account's key in OneCLI to
 those agents only), puts the CLI and its skill in the agent image, and
-registers the key with OneCLI. It needs OneCLI; if that isn't set up it says so, and the channel
+saves the key in the OneCLI vault. It needs OneCLI 3; if that isn't set up it says so, and the channel
 still works without the tool:
 
 The tool's own document asks which agents may use Dial. Ask it here instead: a

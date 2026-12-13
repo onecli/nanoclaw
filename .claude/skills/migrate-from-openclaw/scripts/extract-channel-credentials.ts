@@ -7,9 +7,9 @@
  *     to NanoClaw's `.env`. The NanoClaw *host* process reads these to connect
  *     to the messaging platform; they never enter a container.
  *   - Container-facing API credentials (Anthropic, OpenAI, …) → NOT written
- *     anywhere by this script. The script prints the `onecli secrets create`
- *     command the operator runs so the credential lands in the OneCLI Agent
- *     Vault, which injects it per-request. Raw credentials are never threaded
+ *     anywhere by this script. The skill saves them in this install's OneCLI
+ *     vault (`onecli vaults services add`, through the add-onecli wrapper),
+ *     and the gateway injects them per request. Raw credentials are never threaded
  *     into a container env var.
  *
  * Usage:
@@ -19,7 +19,7 @@
  * Credential VALUES are never emitted to stdout — only masked versions. For
  * channel tokens, `--write-env` writes the real value directly to `.env` so
  * the agent never sees it. For vault credentials the script emits the plan
- * (name/type/host-pattern) but not the value; the operator runs the printed
+ * (name/provider/host) but not the value; the operator runs the printed
  * command, keeping the secret off the chat transcript.
  *
  * Emits a status block on stdout:

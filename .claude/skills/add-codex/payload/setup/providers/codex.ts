@@ -863,7 +863,7 @@ function runInherit(
 /**
  * The Codex CLI can debug a setup failure only if the binary runs AND
  * ~/.codex/auth.json exists (API-key-only installs keep the key in the
- * OneCLI vault, so the host-side CLI has nothing to authenticate with).
+ * gateway's vault, so the host-side CLI has nothing to authenticate with).
  */
 export function isCodexCliUsable(): boolean {
   const codexCheck = spawnSync('codex', ['--version'], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });

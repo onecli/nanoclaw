@@ -1,23 +1,25 @@
 import path from 'node:path';
 
-import { readEnvFile } from '../../../../src/env.js';
 import { recordProviderCredentials } from '../payload/src/gateway-providers/onecli-provider-credentials.js';
 import type {
   GatewayCredentialConnection,
   GatewayCredentialTarget,
   GatewayOAuthCredential,
 } from '../../../../setup/gateways/credential-store.js';
+import { apiError, onecliConnection, type OneCLIConnection } from './onecli-api.js';
 
 export interface KeyInjection {
   headerName: string;
   valueFormat: string;
 }
 
+/** What a provider's credential must look like in the vault. */
 export interface OneCliCredential {
   name: string;
+  /** `openai`: OneCLI's ChatGPT sign-in (an LLM key it refreshes); `generic`: an API key on one host. */
   type: 'openai' | 'generic';
   hostPattern: string;
-  /** Exact path the entry is limited to; absent means the whole host. */
+  /** Exact path the key is limited to; absent means the whole host. */
   pathPattern?: string;
   injectionConfig?: KeyInjection;
   authMode?: 'oauth';
@@ -25,34 +27,20 @@ export interface OneCliCredential {
 
 export interface OneCliCredentialConnection {
   find(options?: { confirmHostChange: (previous: string, next: string) => Promise<boolean> }): Promise<string | null>;
+  /** Whether the entry `find()` saw can be kept as it is (false: it must be replaced with a value). */
+  reusable(): boolean;
   save(value: string, existingId: string | null): Promise<string>;
   keep(existingId: string): Promise<void>;
 }
 
-const BEARER: KeyInjection = { headerName: 'Authorization', valueFormat: 'Bearer {value}' };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function sameInjection(value: unknown, expected: KeyInjection): boolean {
-  return (
-    isRecord(value) &&
-    value.headerName === expected.headerName &&
-    value.valueFormat === expected.valueFormat &&
-    Object.keys(value).every((key) => key === 'headerName' || key === 'valueFormat')
-  );
-}
-
-function namedSecret(payload: unknown, name: string): Record<string, unknown> | undefined {
-  if (!Array.isArray(payload) || !payload.every(isRecord)) {
-    throw new Error('OneCLI returned invalid secret metadata.');
-  }
-  const matches = payload.filter((row) => row.name === name);
-  if (matches.length > 1) {
-    throw new Error(`Multiple ${name} credentials exist. Resolve duplicates in OneCLI before continuing.`);
-  }
-  return matches[0];
+/** A service as the vault lists it: never a value. */
+interface ServiceView {
+  id: string;
+  name: string;
+  kind: 'app' | 'api_key' | 'llm_key';
+  app: string | null;
+  hosts: string[];
+  version: number;
 }
 
 function exactHost(value: unknown): value is string {
@@ -65,168 +53,163 @@ function exactHost(value: unknown): value is string {
   }
 }
 
-/** Read metadata only. Never edit an inherited, ambiguous, or differently scoped credential. */
-export function findOneCliCredential(payload: unknown, descriptor: OneCliCredential): string | null {
-  const secret = namedSecret(payload, descriptor.name);
-  if (!secret) return null;
-  const injection = descriptor.injectionConfig;
-  // An older provider setup used bearer injection for every generic key. Only
-  // that known mistake may be repaired; arbitrary rules belong to the operator.
-  const knownKeyMapping =
-    !injection || sameInjection(secret.injectionConfig, injection) || sameInjection(secret.injectionConfig, BEARER);
+function namedService(services: ServiceView[], name: string): ServiceView | undefined {
+  const matches = services.filter((service) => service.name === name);
+  if (matches.length > 1) {
+    throw new Error(`Multiple ${name} credentials exist. Resolve duplicates in OneCLI before continuing.`);
+  }
+  return matches[0];
+}
+
+/**
+ * Read metadata only. Never edit an app, a key of another kind, or one on
+ * another host. OneCLI 3 does not list a key's path or header, so those are
+ * not compared: a key saved by this setup carries the ones it was given.
+ */
+export function findOneCliCredential(services: ServiceView[], descriptor: OneCliCredential): ServiceView | null {
+  const service = namedService(services, descriptor.name);
+  if (!service) return null;
+  const oauth = descriptor.type === 'openai';
   const mismatches = [
-    typeof secret.id !== 'string' || !secret.id.trim() ? 'id' : undefined,
-    secret.type !== descriptor.type ? 'type' : undefined,
-    secret.hostPattern !== descriptor.hostPattern ? 'hostPattern' : undefined,
-    // Legacy OneCLI responses omitted both source fields and only supported
-    // inline values. Explicit external or unknown sources remain ineligible.
-    secret.valueSource !== undefined && secret.valueSource !== 'inline' ? 'valueSource' : undefined,
-    secret.opRef !== undefined && secret.opRef !== null ? 'opRef' : undefined,
-    secret.scope !== 'project' ? 'scope' : undefined,
-    (secret.pathPattern || undefined) !== descriptor.pathPattern ? 'pathPattern' : undefined,
-    !knownKeyMapping ? 'injectionConfig' : undefined,
-    descriptor.authMode && (!isRecord(secret.metadata) || secret.metadata.authMode !== descriptor.authMode)
-      ? 'metadata.authMode'
-      : undefined,
+    oauth ? (service.kind !== 'llm_key' || service.app !== 'openai' ? 'kind' : undefined) : undefined,
+    !oauth ? (service.kind !== 'api_key' ? 'kind' : undefined) : undefined,
+    !oauth && service.hosts[0] !== descriptor.hostPattern ? 'host' : undefined,
   ].filter((field) => field !== undefined);
   if (mismatches.length) {
     throw new Error(
       `The ${descriptor.name} vault entry has unexpected metadata in: ${mismatches.join(', ')}. Check those fields in OneCLI.`,
     );
   }
-  return secret.id as string;
+  return service;
 }
 
-/** Use this installation's management connection, independently of the global OneCLI CLI configuration. */
+/** Use this install's vault, independently of the global OneCLI CLI sign-in. */
 export function createOneCliCredentialConnection(
   descriptor: OneCliCredential,
-  url?: string,
-  apiKey?: string,
-  fetchImpl: typeof fetch = globalThis.fetch,
-  root = process.cwd(),
+  connect: () => OneCLIConnection = () => onecliConnection(),
 ): OneCliCredentialConnection {
-  // The setup wizard may have written these after src/config was imported.
-  const saved = readEnvFile(['ONECLI_URL', 'ONECLI_API_KEY', 'ONECLI_PROJECT_ID'], root);
-  url ??= process.env.ONECLI_URL || saved.ONECLI_URL;
-  apiKey ??= process.env.ONECLI_API_KEY || saved.ONECLI_API_KEY;
-  if (!url) throw new Error(`Configure ONECLI_URL before connecting the ${descriptor.name} credential.`);
-  const base = new URL(url);
-  if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
-    throw new Error('ONECLI_URL must be an HTTP(S) gateway URL without embedded credentials, query, or fragment.');
-  }
-  const projectId = process.env.ONECLI_PROJECT_ID || saved.ONECLI_PROJECT_ID;
-  const request = async (suffix: string, method: string, body?: unknown): Promise<unknown> => {
+  let connection: OneCLIConnection | undefined;
+  const vault = () => (connection ??= connect());
+  const guard = async <T>(work: () => Promise<T>): Promise<T> => {
     try {
-      const response = await fetchImpl(`${base.href.replace(/\/+$/, '')}/v1/secrets${suffix}`, {
-        method,
-        headers: {
-          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-          ...(projectId ? { 'X-Project-Id': projectId } : {}),
-          ...(body ? { 'Content-Type': 'application/json' } : {}),
-        },
-        ...(body ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(30_000),
-        redirect: 'error',
-      });
-      if (!response.ok) throw new Error();
-      return await response.json();
-    } catch {
-      // API responses can include previews of secrets. Never echo them or a
-      // transport error, including when a successful write's response is lost.
-      throw new Error(
-        `Could not confirm the ${descriptor.name} credential in OneCLI. Check gateway connectivity and management permissions, then retry.`,
-      );
+      return await work();
+    } catch (err) {
+      // An answer can quote what was sent. Never echo it, and never a transport error.
+      if (apiError(err) || err instanceof TypeError) {
+        throw new Error(
+          `Could not confirm the ${descriptor.name} credential in OneCLI. Check that OneCLI is running and the key in .env manages the vault, then retry.`,
+        );
+      }
+      throw err;
     }
   };
-  // A host move is explicit and keeps the granted ID. Revalidate the old
-  // descriptor on the final read so an edit during prompts cannot be adopted.
+  const list = () =>
+    guard(async () => {
+      const { client, vaultId } = vault();
+      const services: ServiceView[] = [];
+      for await (const service of client.services.iterate(vaultId)) services.push(service);
+      return services;
+    });
+  // A host move cannot be made in place in OneCLI 3: the key is saved again
+  // on the new host and the old one deleted. Revalidated on the final read so
+  // an edit during prompts cannot be adopted.
   let expected = descriptor;
+  let moveFrom: string | null = null;
   const find: OneCliCredentialConnection['find'] = async (options) => {
-    const metadata = await request('', 'GET');
-    const secret = namedSecret(metadata, descriptor.name);
+    const services = await list();
+    const service = namedService(services, descriptor.name);
     if (
       options &&
       expected === descriptor &&
       descriptor.type === 'generic' &&
       descriptor.injectionConfig &&
       !descriptor.authMode &&
-      secret &&
-      secret.hostPattern !== descriptor.hostPattern &&
-      exactHost(secret.hostPattern) &&
+      service &&
+      service.hosts[0] !== descriptor.hostPattern &&
+      exactHost(service.hosts[0]) &&
       exactHost(descriptor.hostPattern)
     ) {
-      const previous = { ...descriptor, hostPattern: secret.hostPattern };
-      findOneCliCredential(metadata, previous);
+      const previous = { ...descriptor, hostPattern: service.hosts[0] };
+      findOneCliCredential(services, previous);
       if (!(await options.confirmHostChange(previous.hostPattern, descriptor.hostPattern))) {
         throw new Error(
           `The ${descriptor.name} credential host change cancelled. Existing credential and defaults are unchanged.`,
         );
       }
       expected = previous;
+      moveFrom = service.id;
     }
-    return findOneCliCredential(metadata, expected);
+    return findOneCliCredential(services, expected)?.id ?? null;
   };
-  const hostUpdate = () =>
-    expected.hostPattern === descriptor.hostPattern ? {} : { hostPattern: descriptor.hostPattern };
+  const current = async (existingId: string | null): Promise<ServiceView | null> => {
+    const found = findOneCliCredential(await list(), expected);
+    if ((found?.id ?? null) !== existingId) {
+      throw new Error(`The ${descriptor.name} vault entry changed during setup. Check OneCLI and retry.`);
+    }
+    return found;
+  };
+  const create = (value: string, name = descriptor.name) =>
+    guard(async () => {
+      const { client, vaultId } = vault();
+      const created =
+        descriptor.type === 'openai'
+          ? await client.services.create(vaultId, { kind: 'llm_key', provider: 'openai', name, value })
+          : await client.services.create(vaultId, {
+              kind: 'api_key',
+              name,
+              hostPattern: descriptor.hostPattern,
+              ...(descriptor.pathPattern ? { pathPattern: descriptor.pathPattern } : {}),
+              injectionConfig: descriptor.injectionConfig ?? {
+                headerName: 'Authorization',
+                valueFormat: 'Bearer {value}',
+              },
+              value,
+            });
+      return created.id;
+    });
   return {
     find,
+    reusable: () => moveFrom === null,
     async keep(existingId) {
-      const metadata = await request('', 'GET');
-      if (findOneCliCredential(metadata, expected) !== existingId) {
-        throw new Error(`The ${descriptor.name} vault entry changed during setup. Check OneCLI and retry.`);
-      }
-      const secret = (metadata as Array<Record<string, unknown>>).find((row) => row.id === existingId)!;
-      const changes = {
-        ...hostUpdate(),
-        ...(descriptor.injectionConfig && !sameInjection(secret.injectionConfig, descriptor.injectionConfig)
-          ? { injectionConfig: descriptor.injectionConfig }
-          : {}),
-      };
-      if (Object.keys(changes).length) {
-        await request(`/${encodeURIComponent(existingId)}`, 'PATCH', changes);
-        expected = descriptor;
-      }
+      if (moveFrom) throw new Error(`Moving ${descriptor.name} to ${descriptor.hostPattern} needs its value again.`);
+      await current(existingId);
     },
     async save(value, existingId) {
       if (!value.trim()) throw new Error(`Cannot save an empty ${descriptor.name} credential.`);
-      if ((await find()) !== existingId) {
-        throw new Error(`The ${descriptor.name} vault entry changed during setup. Check OneCLI and retry.`);
-      }
-      if (existingId) {
-        await request(`/${encodeURIComponent(existingId)}`, 'PATCH', {
-          value,
-          ...hostUpdate(),
-          ...(descriptor.injectionConfig ? { injectionConfig: descriptor.injectionConfig } : {}),
+      const found = await current(existingId);
+      // A move that failed half way left its copy: it is this setup's, and in the way.
+      const leftover = namedService(await list(), `${descriptor.name} (moving)`);
+      if (leftover) await guard(() => vault().client.services.delete(leftover.id));
+      if (found && moveFrom) {
+        // Two services cannot share a name: the new one takes a temporary
+        // name until the old one is gone.
+        const id = await create(value, `${descriptor.name} (moving)`);
+        await guard(async () => {
+          await vault().client.services.delete(found.id);
+          await vault().client.services.update(id, { name: descriptor.name });
         });
+        moveFrom = null;
         expected = descriptor;
-        return existingId;
+        return id;
       }
-      const result = await request('', 'POST', {
-        name: descriptor.name,
-        type: descriptor.type,
-        valueSource: 'inline',
-        hostPattern: descriptor.hostPattern,
-        ...(descriptor.pathPattern ? { pathPattern: descriptor.pathPattern } : {}),
-        value,
-        ...(descriptor.injectionConfig ? { injectionConfig: descriptor.injectionConfig } : {}),
-      });
-      // Return the ID alone: the create response may also contain a key preview.
-      if (!isRecord(result) || typeof result.id !== 'string' || !result.id) {
-        throw new Error('OneCLI did not confirm the saved credential ID. Check its entries before retrying.');
+      if (found) {
+        await guard(() => vault().client.services.setValue(found.id, value, { ifMatch: found.version }));
+        return found.id;
       }
-      return result.id;
+      return create(value);
     },
   };
 }
 
 /**
  * Native OneCLI translation is confined to this adapter. The seam hands over a
- * destination, a header scheme, and parsed values; the vault id, the PATCH-vs-
- * POST choice, and the stored JSON shape never leave this file.
+ * destination, a header scheme, and parsed values; the vault id, the update
+ * choice, and the stored JSON shape never leave this file.
  */
 export function createProviderCredentialConnection(
   target: GatewayCredentialTarget,
   root = process.cwd(),
+  connect: () => OneCLIConnection = () => onecliConnection(root),
 ): GatewayCredentialConnection {
   if (target.kind === 'oauth' && target.oauth.profile !== 'chatgpt') {
     throw new Error(
@@ -236,17 +219,14 @@ export function createProviderCredentialConnection(
   const vault = createOneCliCredentialConnection(
     {
       name: target.name,
-      // OneCLI's `openai` type is its native ChatGPT-subscription record: it
-      // refreshes the token and injects the account header itself.
+      // OneCLI's `openai` LLM key holds the ChatGPT sign-in: it refreshes the
+      // token and injects the account header itself.
       type: target.kind === 'oauth' ? 'openai' : 'generic',
       hostPattern: target.host,
       ...(target.path ? { pathPattern: target.path } : {}),
       ...(target.kind === 'api-key' ? { injectionConfig: target.injection } : { authMode: 'oauth' as const }),
     },
-    undefined,
-    undefined,
-    globalThis.fetch,
-    root,
+    connect,
   );
   // OneCLI injects by host pattern; the runtime's placeholder is never matched.
   void target.proxyValue;
@@ -255,15 +235,14 @@ export function createProviderCredentialConnection(
     if (observed === undefined) throw new Error(`Look up the ${target.name} credential before keeping or saving it.`);
     return observed;
   };
-  // Groups running this provider are granted the recorded ids; keeping records too, so a retried login repairs it.
+  // Groups running this provider get the recorded ids; keeping records too, so a retried login repairs it.
   const record = async (id: string) => {
     if (target.provider) await recordProviderCredentials(path.join(root, 'data'), target.provider, [id]);
   };
   return {
     async find(options) {
       observed = await vault.find(options);
-      // An inline OneCLI entry can always be kept: a host move is a metadata PATCH.
-      return observed === null ? null : { reusable: true };
+      return observed === null ? null : { reusable: vault.reusable() };
     },
     async keep() {
       const id = require();
@@ -279,7 +258,7 @@ export function createProviderCredentialConnection(
   };
 }
 
-/** OneCLI's `openai` record has its own login-file shape; a parsed chatgpt OAuth login is re-encoded into it. */
+/** OneCLI's `openai` sign-in has its own login-file shape; a parsed chatgpt OAuth login is re-encoded into it. */
 export function encodeOneCliValue(target: GatewayCredentialTarget, value: string | GatewayOAuthCredential): string {
   if (target.kind === 'api-key') {
     if (typeof value !== 'string') throw new Error('An API-key connection stores a string value.');
@@ -288,8 +267,6 @@ export function encodeOneCliValue(target: GatewayCredentialTarget, value: string
   if (typeof value === 'string' || value.profile !== target.oauth.profile) {
     throw new Error(`This connection stores the ${target.oauth.profile} OAuth profile.`);
   }
-  // Unattended refresh through the pinned OneCLI is not yet verified; see
-  // .claude/skills/add-onecli/references/chatgpt-oauth-refresh.md for the manual procedure.
   return JSON.stringify({
     tokens: {
       access_token: value.accessToken,

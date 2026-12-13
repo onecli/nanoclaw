@@ -58,7 +58,7 @@ bash nanoclaw.sh
 - **计划任务** — 运行 Claude 的周期性作业，可以给您回发消息。
 - **网络访问** — 搜索和抓取网页内容。
 - **容器隔离** — 智能体在 Docker（macOS/Linux/WSL2）中沙箱化运行，可选 [Docker Sandboxes](docs/docker-sandboxes.md) 的微虚拟机隔离，或在 macOS 上选用 Apple Container 作为原生运行时。
-- **凭据安全** — 智能体不持有原始 API key。出站请求经由 [OneCLI 的 Agent Vault](https://github.com/onecli/onecli)，在请求时注入凭据，并按每个智能体执行策略和速率限制。
+- **凭据安全** — 智能体不持有原始 API key。出站请求经由 [OneCLI](https://github.com/onecli/onecli) 3，在请求时注入凭据。每个智能体组有一个智能体会话，每个服务可设为 Allow、Ask 或 Never。
 
 ## 使用方法
 
@@ -149,7 +149,7 @@ Docker 提供跨平台支持（macOS、Linux、Windows via WSL2）和成熟的�
 
 **这个项目安全吗？**
 
-智能体运行在容器里，而不是躲在应用级权限检查之后。它们只能访问明确挂载的目录。凭据不会进入容器——出站 API 请求通过 [OneCLI 的 Agent Vault](https://github.com/onecli/onecli) 在代理层注入认证，并支持速率限制和访问策略。您仍然应该审查自己要运行的代码，但代码库小到您真的能做到。完整的安全模型见 [安全文档](https://docs.nanoclaw.dev/concepts/security)。
+智能体运行在容器里，而不是躲在应用级权限检查之后。它们只能访问明确挂载的目录。凭据不会进入容器——出站 API 请求通过 [OneCLI](https://github.com/onecli/onecli) 3 在代理层注入认证，并支持速率限制和访问策略。您仍然应该审查自己要运行的代码，但代码库小到您真的能做到。完整的安全模型见 [安全文档](https://docs.nanoclaw.dev/concepts/security)。
 
 **为什么没有配置文件？**
 

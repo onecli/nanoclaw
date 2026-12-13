@@ -83,15 +83,15 @@ describe('classifyCredential — vault vs .env routing', () => {
     const d = classifyCredential('anthropic');
     expect(d).toEqual({
       destination: 'vault',
-      plan: { name: 'Anthropic', type: 'anthropic', hostPattern: 'api.anthropic.com' },
+      plan: { name: 'Anthropic', provider: 'anthropic', host: 'api.anthropic.com' },
     });
   });
 
-  it('routes container-facing OpenAI credentials to the vault as api_key', () => {
+  it('routes container-facing OpenAI credentials to the vault as an OpenAI LLM key', () => {
     const d = classifyCredential('openai');
     expect(d?.destination).toBe('vault');
-    expect(d?.plan?.type).toBe('api_key');
-    expect(d?.plan?.hostPattern).toBe('api.openai.com');
+    expect(d?.plan?.provider).toBe('openai');
+    expect(d?.plan?.host).toBe('api.openai.com');
   });
 
   it('keeps host-side channel tokens in .env, never the vault', () => {

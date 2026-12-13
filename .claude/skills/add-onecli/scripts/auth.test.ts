@@ -1,253 +1,164 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-const child = vi.hoisted(() => ({ exec: vi.fn(), spawn: vi.fn() }));
-vi.mock('node:child_process', () => ({ execFileSync: child.exec, spawnSync: child.spawn }));
-const prompts = vi.hoisted(() => ({ select: vi.fn(), password: vi.fn() }));
+import { apiFailure, fakeConnection, service, type FakeService } from './fake-onecli.js';
+
+const child = vi.hoisted(() => ({ spawn: vi.fn() }));
+vi.mock('node:child_process', () => ({ spawnSync: child.spawn }));
+const prompts = vi.hoisted(() => ({ select: vi.fn(), password: vi.fn(), success: vi.fn(), warn: vi.fn() }));
 vi.mock('@clack/prompts', () => ({
   select: prompts.select,
   password: prompts.password,
   isCancel: () => false,
-  log: { success: vi.fn(), warn: vi.fn() },
+  log: { success: prompts.success, warn: prompts.warn },
+}));
+// The install's connection, without the SDK: each test hands in its own vault.
+const vault = vi.hoisted(() => ({ current: undefined as unknown }));
+vi.mock('./onecli-api.js', async (original) => ({
+  ...(await original<typeof import('./onecli-api.js')>()),
+  onecliConnection: () => vault.current,
 }));
 
-import { run } from './auth.js';
+import { run, saveSecret } from './auth.js';
 
 let root: string;
 const record = () =>
   JSON.parse(fs.readFileSync(path.join(root, 'data', 'onecli', 'provider-credentials.json'), 'utf8')).providers;
-// The sign-in script writes the captured token to the path it is given.
-const signIn = () =>
-  child.spawn.mockImplementationOnce((_cmd: string, args: string[]) => {
-    fs.writeFileSync(args[1], 'sk-ant-oat01-fixture');
-    return { status: 0 };
-  });
+const useVault = (services: FakeService[] = []) => {
+  const fake = fakeConnection({ 'vault-1': services });
+  vault.current = fake.connection;
+  return fake;
+};
+const argv = process.argv;
 beforeEach(() => {
+  // run() reads its provider from argv[2]: always Claude here.
+  process.argv = [argv[0], argv[1], 'claude'];
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'onecli-auth-'));
   vi.spyOn(process, 'cwd').mockReturnValue(root);
+  vi.stubEnv('NANOCLAW_ANTHROPIC_BASE_URL', '');
+  vi.stubEnv('NANOCLAW_ANTHROPIC_AUTH_TOKEN', '');
+  vi.stubEnv('ANTHROPIC_BASE_URL', '');
 });
 afterEach(() => {
+  process.argv = argv;
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.resetAllMocks();
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-it('records the id of a Claude key saved for a custom endpoint', async () => {
+it('saves a Claude key as an Anthropic LLM key and records it', async () => {
+  const fake = useVault();
+  expect(await saveSecret(fake.connection, 'sk-ant-api03-fixture')).toBe('created-1');
+  expect(fake.services.create).toHaveBeenCalledExactlyOnceWith('vault-1', {
+    kind: 'llm_key',
+    provider: 'anthropic',
+    name: 'Anthropic',
+    value: 'sk-ant-api03-fixture',
+  });
+  expect(record()).toEqual({ claude: ['created-1'] });
+});
+
+it('saves a custom endpoint token as a bearer API key on its host', async () => {
   vi.stubEnv('NANOCLAW_ANTHROPIC_BASE_URL', 'https://llm.example.test');
   vi.stubEnv('NANOCLAW_ANTHROPIC_AUTH_TOKEN', 'fixture-token');
-  child.exec.mockReturnValueOnce('{"id":"sec-claude","name":"Anthropic"}');
+  const fake = useVault();
   await run();
-  expect(child.exec.mock.calls[0][1]).toEqual(expect.arrayContaining(['secrets', 'create', '--name', 'Anthropic']));
-  expect(record()).toEqual({ claude: ['sec-claude'] });
+  expect(fake.services.create).toHaveBeenCalledExactlyOnceWith('vault-1', {
+    kind: 'api_key',
+    name: 'Anthropic',
+    hostPattern: 'llm.example.test',
+    injectionConfig: { headerName: 'Authorization', valueFormat: 'Bearer {value}' },
+    value: 'fixture-token',
+  });
+  expect(record()).toEqual({ claude: ['created-1'] });
+  expect(fs.readFileSync(path.join(root, '.env'), 'utf8')).toBe('ANTHROPIC_BASE_URL=https://llm.example.test\n');
 });
 
-it('records the Anthropic secret a subscription sign-in saved', async () => {
-  child.exec
-    .mockReturnValueOnce(JSON.stringify({ data: [{ id: 'sec-vercel', name: 'Vercel', type: 'generic' }] }))
-    .mockReturnValueOnce(JSON.stringify({ data: [{ id: 'sec-vercel', name: 'Vercel', type: 'generic' }] }))
-    .mockReturnValueOnce('') // secrets create, no id in its output
-    .mockReturnValueOnce(
-      JSON.stringify({
-        data: [
-          { id: 'sec-vercel', name: 'Vercel', type: 'generic' },
-          { id: 'sec-sub', name: 'Anthropic', type: 'anthropic' },
-        ],
-      }),
-    );
+it('lets OneCLI name the key when another holds the name, and reports a refusal plainly', async () => {
+  const fake = useVault();
+  fake.services.create.mockRejectedValueOnce(apiFailure(409, 'CONFLICT'));
+  await saveSecret(fake.connection, 'sk-ant-api03-fixture');
+  expect(fake.services.create.mock.calls[1][1]).not.toHaveProperty('name');
+
+  fake.services.create.mockRejectedValueOnce(apiFailure(422, 'VALIDATION', 'sk-ant-api03-fixture is invalid'));
+  await expect(saveSecret(fake.connection, 'sk-ant-api03-fixture')).rejects.toThrow(/^Anthropic refused this key/);
+  fake.services.create.mockRejectedValueOnce(new TypeError('fetch failed'));
+  await expect(saveSecret(fake.connection, 'sk-ant-api03-fixture')).rejects.toThrow(/Check that OneCLI is running/);
+  expect(record()).toEqual({ claude: ['created-1'] });
+});
+
+it('records the token a subscription sign-in captured, and removes its file', async () => {
+  const fake = useVault();
+  let file = '';
+  child.spawn.mockImplementationOnce((_cmd: string, args: string[]) => {
+    file = args[1];
+    fs.writeFileSync(file, 'sk-ant-oat01-fixture\n');
+    return { status: 0 };
+  });
   prompts.select.mockResolvedValueOnce('subscription');
-  signIn();
   await run();
-  const calls = child.exec.mock.calls.map(([, args]) => args as string[]);
-  expect(calls.filter((a) => a[1] === 'list').every((a) => a.includes('--max') && a.includes('0'))).toBe(true);
-  expect(calls.find((a) => a[1] === 'create')).toEqual(expect.arrayContaining(['--type', 'anthropic', '--file']));
-  expect(record()).toEqual({ claude: ['sec-sub'] });
+  expect(fake.services.create.mock.calls[0][1]).toMatchObject({ value: 'sk-ant-oat01-fixture' });
+  expect(record()).toEqual({ claude: ['created-1'] });
+  expect(fs.existsSync(path.dirname(file))).toBe(false);
 });
 
-it('an already saved Anthropic key is recorded; a differently named or OpenCode key does not count as connected', async () => {
-  child.exec.mockReturnValueOnce(JSON.stringify({ data: [{ id: 'sec-a', name: 'Anthropic', type: 'anthropic' }] }));
+it('saves nothing when the subscription sign-in fails', async () => {
+  const fake = useVault();
+  child.spawn.mockReturnValueOnce({ status: 1 });
+  prompts.select.mockResolvedValueOnce('subscription');
+  await expect(run()).rejects.toThrow('Claude subscription sign-in failed');
+  expect(fake.services.create).not.toHaveBeenCalled();
+});
+
+it('saves a pasted token', async () => {
+  const fake = useVault();
+  prompts.select.mockResolvedValueOnce('oauth');
+  prompts.password.mockResolvedValueOnce('  sk-ant-oat01-fixture  ');
   await run();
-  expect(record()).toEqual({ claude: ['sec-a'] });
+  expect(fake.services.create.mock.calls[0][1]).toMatchObject({ value: 'sk-ant-oat01-fixture' });
+});
+
+it('moves a key from .env into OneCLI and takes it out of .env', async () => {
+  const fake = useVault();
+  fs.writeFileSync(path.join(root, '.env'), 'KEEP=1\nANTHROPIC_API_KEY=sk-ant-api03-fixture\n');
+  await run();
+  expect(fake.services.create.mock.calls[0][1]).toMatchObject({ value: 'sk-ant-api03-fixture' });
+  expect(fs.readFileSync(path.join(root, '.env'), 'utf8')).toBe('KEEP=1\n');
   expect(prompts.select).not.toHaveBeenCalled();
-  fs.rmSync(path.join(root, 'data'), { recursive: true });
-  child.exec.mockReturnValueOnce(
-    JSON.stringify({
-      data: [
-        { id: 'sec-oc', name: 'OpenCode anthropic', type: 'generic' },
-        { id: 'sec-bob', name: 'Anthropic (Bob)', type: 'anthropic' },
-      ],
-    }),
+});
+
+it('refuses two Anthropic credentials in .env', async () => {
+  useVault();
+  fs.writeFileSync(
+    path.join(root, '.env'),
+    'ANTHROPIC_API_KEY=sk-ant-api03-fixture\nCLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-fixture\n',
   );
-  prompts.select.mockResolvedValueOnce('skip');
-  await run();
-  expect(prompts.select).toHaveBeenCalledOnce();
-  expect(fs.existsSync(path.join(root, 'data'))).toBe(false);
+  await expect(run()).rejects.toThrow(/Multiple Anthropic credentials .*ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN/);
 });
 
-it('with duplicate Anthropic secrets and none recorded, asks to sign in and records only the new one', async () => {
-  const dupes = [
-    { id: 'sec-a', name: 'Anthropic', type: 'anthropic' },
-    { id: 'sec-b', name: 'Anthropic', type: 'anthropic' },
-  ];
-  child.exec
-    .mockReturnValueOnce(JSON.stringify({ data: dupes }))
-    .mockReturnValueOnce(JSON.stringify({ data: dupes }))
-    .mockReturnValueOnce('')
-    .mockReturnValueOnce(JSON.stringify({ data: [...dupes, { id: 'sec-new', name: 'Anthropic', type: 'anthropic' }] }));
-  prompts.select.mockResolvedValueOnce('subscription');
-  signIn();
-  await run();
-  expect(prompts.select).toHaveBeenCalledOnce();
-  expect(record()).toEqual({ claude: ['sec-new'] });
-});
-
-it('a recorded Claude key counts as connected and another same-named key is not added', async () => {
+it('asks nothing when Claude groups already get a recorded key', async () => {
+  const fake = useVault([service({ id: 'svc-claude', name: 'Claude', kind: 'llm_key', app: 'anthropic' })]);
   fs.mkdirSync(path.join(root, 'data', 'onecli'), { recursive: true });
   fs.writeFileSync(
     path.join(root, 'data', 'onecli', 'provider-credentials.json'),
-    JSON.stringify({ providers: { claude: ['sec-own'] }, matched: [] }),
-  );
-  child.exec.mockReturnValueOnce(
-    JSON.stringify({
-      data: [
-        { id: 'sec-own', name: 'Anthropic' },
-        { id: 'sec-other', name: 'Anthropic' },
-      ],
-    }),
+    JSON.stringify({ providers: { claude: ['svc-claude'] }, matched: [] }),
   );
   await run();
   expect(prompts.select).not.toHaveBeenCalled();
-  expect(record()).toEqual({ claude: ['sec-own'] });
+  expect(fake.services.create).not.toHaveBeenCalled();
 });
 
-const writeFile = (value: object) => {
-  fs.mkdirSync(path.join(root, 'data', 'onecli'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'data', 'onecli', 'provider-credentials.json'), JSON.stringify(value));
-};
-
-it('a recorded Claude key that left the vault is not replaced by a same-named key', async () => {
-  writeFile({ providers: { claude: ['sec-gone'] }, matched: ['claude'] });
-  child.exec.mockReturnValueOnce(JSON.stringify({ data: [{ id: 'sec-other', name: 'Anthropic' }] }));
+it('does not count another provider’s key or an unrecorded Anthropic key under another name', async () => {
+  const fake = useVault([
+    service({ id: 'svc-other', name: 'Team Anthropic', kind: 'llm_key', app: 'anthropic' }),
+    service({ id: 'svc-codex', name: 'Codex', kind: 'llm_key', app: 'openai' }),
+  ]);
   prompts.select.mockResolvedValueOnce('skip');
   await run();
   expect(prompts.select).toHaveBeenCalledOnce();
-  expect(record()).toEqual({ claude: ['sec-gone'] });
-});
-
-it('a login recorded while setup reads the vault is not widened by the name match', async () => {
-  child.exec.mockImplementationOnce(() => {
-    writeFile({ providers: { claude: ['sec-own'] }, matched: [] });
-    return JSON.stringify({ data: [{ id: 'sec-legacy', name: 'Anthropic' }] });
-  });
-  prompts.select.mockResolvedValueOnce('skip');
-  await run();
-  expect(record()).toEqual({ claude: ['sec-own'] });
-});
-
-it('a subscription sign-in that sees two new Anthropic secrets records neither and says so', async () => {
-  child.exec
-    .mockReturnValueOnce(JSON.stringify({ data: [] }))
-    .mockReturnValueOnce(JSON.stringify({ data: [] }))
-    .mockReturnValueOnce('')
-    .mockReturnValueOnce(
-      JSON.stringify({
-        data: [
-          { id: 'sec-x', name: 'Anthropic' },
-          { id: 'sec-y', name: 'Anthropic' },
-        ],
-      }),
-    );
-  prompts.select.mockResolvedValueOnce('subscription');
-  signIn();
-  await expect(run()).rejects.toThrow(/more than one/);
-  expect(fs.existsSync(path.join(root, 'data', 'onecli', 'provider-credentials.json'))).toBe(false);
-});
-
-it('saves a subscription token only under the name setup records', async () => {
-  // A custom name would be saved but never recorded, so the group gets no key.
-  const script = fs.readFileSync(path.join(__dirname, 'register-claude-token.sh'), 'utf8');
-  expect(script).not.toMatch(/SECRET_NAME|onecli secrets/);
-  child.exec.mockImplementation((_cmd: string, args: string[]) =>
-    args[1] === 'list' ? '{"data":[]}' : '{"id":"sec-sub","name":"Anthropic"}',
-  );
-  prompts.select.mockResolvedValueOnce('subscription');
-  signIn();
-  await run();
-  const create = child.exec.mock.calls.find(([, args]) => args[1] === 'create')?.[1];
-  expect(create).toEqual(expect.arrayContaining(['--name', 'Anthropic']));
-  expect(record()).toEqual({ claude: ['sec-sub'] });
-});
-
-describe('pasted Claude keys', () => {
-  const argv = process.argv;
-  // What `secrets create` read from its --file; the key itself never goes on argv.
-  let saved: string | undefined;
-  beforeEach(() => {
-    // No .env and no saved secret, so run() goes straight to the prompt.
-    process.argv = [argv[0], argv[1], 'claude'];
-    vi.stubEnv('NANOCLAW_ANTHROPIC_BASE_URL', '');
-    saved = undefined;
-    child.exec.mockImplementation((_cmd: string, args: string[]) => {
-      if (args[1] === 'list') return '{"data":[]}';
-      saved = fs.readFileSync(args[args.indexOf('--file') + 1], 'utf8');
-      return '{"id":"sec-new","name":"Anthropic"}';
-    });
-  });
-  afterEach(() => {
-    process.argv = argv;
-  });
-
-  it('saves a pasted service-account API key, and the API-key prompt accepts every API key type', async () => {
-    prompts.select.mockResolvedValueOnce('api');
-    prompts.password.mockResolvedValueOnce(' sk-ant-svc01-\nfixture ');
-    await run();
-    expect(child.exec).toHaveBeenCalledWith(
-      'onecli',
-      expect.arrayContaining(['create', '--type', 'anthropic', '--file']),
-      expect.anything(),
-    );
-    expect(saved).toBe('sk-ant-svc01-fixture');
-    expect(child.exec.mock.calls.flatMap(([, args]) => args)).not.toContain('sk-ant-svc01-fixture');
-    expect(record()).toEqual({ claude: ['sec-new'] });
-    const { message, validate } = prompts.password.mock.calls[0][0];
-    expect(message).toMatch(/one workspace/);
-    for (const key of ['sk-ant-api03-x', 'sk-ant-usr01-x', 'sk-ant-svc01-x']) expect(validate?.(key)).toBeUndefined();
-    expect(validate?.('')).toBe('Required');
-  });
-
-  it('saves an OAuth token pasted into the API-key prompt the same way as the OAuth path', async () => {
-    // OneCLI reads the auth mode from the value, so both paths make the same call.
-    prompts.select.mockResolvedValueOnce('api');
-    prompts.password.mockResolvedValueOnce(' sk-ant-oat01-\nfixture ');
-    await run();
-    expect(child.exec).toHaveBeenCalledWith(
-      'onecli',
-      [
-        'secrets',
-        'create',
-        '--name',
-        'Anthropic',
-        '--type',
-        'anthropic',
-        '--host-pattern',
-        'api.anthropic.com',
-        '--file',
-        expect.any(String),
-      ],
-      expect.anything(),
-    );
-    expect(saved).toBe('sk-ant-oat01-fixture');
-    expect(prompts.password.mock.calls[0][0].validate?.('sk-ant-oat01-x')).toBeUndefined();
-  });
-
-  it('rejects an API key in the OAuth-token prompt', async () => {
-    prompts.select.mockResolvedValueOnce('oauth');
-    prompts.password.mockResolvedValueOnce('sk-ant-oat01-fixture');
-    await run();
-    const { validate } = prompts.password.mock.calls[0][0];
-    expect(validate?.('sk-ant-oat01-x')).toBeUndefined();
-    expect(validate?.('sk-ant-svc01-x')).toMatch(/sk-ant-oat/);
-  });
+  expect(prompts.warn).toHaveBeenCalledWith(expect.stringMatching(/not connected/));
+  expect(fake.services.create).not.toHaveBeenCalled();
 });

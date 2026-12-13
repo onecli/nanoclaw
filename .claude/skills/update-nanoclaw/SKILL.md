@@ -216,6 +216,9 @@ Process requirements one at a time.
   it directly. Do not require a harness-specific skill invocation feature.
 - For OneCLI pin moves, follow `docs/onecli-upgrades.md`; record the exact old
   version or rollback command because OneCLI is outside the Git snapshot.
+- A move from OneCLI 1.x to 3 ends with
+  `pnpm exec tsx .claude/skills/add-onecli/scripts/setup.ts`, which writes the
+  new OneCLI settings (`ONECLI_URL` on the API port, `ONECLI_VAULT_ID`) to `.env`.
 
 If a migration intentionally changes tracked files, review and commit those
 changes before acknowledging it. Finish refuses a dirty cut-over checkout.

@@ -24,21 +24,21 @@ rm -rf container/skills/dial-cli
 
 ## 3. Remove the OneCLI credential
 
-Deleting the Dial secret revokes it for every agent, because its grants go with
-it; no agent's other grants are touched. On a gateway shared with another
-install, that install loses Dial too. This deletes every Dial secret the skill
-wrote (a name containing "dial", scoped to `api.getdial.ai`). It runs in a
-subshell, so a failure stops it without closing your shell:
+Deleting the Dial service from this install's vault takes it from every agent
+session that holds it; no session's other services are touched. This deletes
+every Dial key the skill wrote (an API key whose name contains "dial", on
+`api.getdial.ai`). It runs in a subshell, so a failure stops it without closing
+your shell:
 
 ```bash
 (
-L=$(onecli secrets list --max 0) && [ -n "$(printf '%s' "$L" | tr -d '[:space:]')" ] && ids=$(printf '%s' "$L" | jq -r '(if type == "array" then . elif (type == "object") and ((.data | type) == "array") then .data else error("not a secret list") end)[] | select(.hostPattern == "api.getdial.ai" and (.name | test("(?i)dial"))) | .id') || { echo "could not read the OneCLI secrets; nothing deleted" >&2; exit 1; }; for id in $(printf '%s' "$ids"); do onecli secrets delete --id "$id" || exit 1; done
+OC=".claude/skills/add-onecli/scripts/onecli.ts"; L=$(pnpm exec tsx "$OC" vaults services list) && [ -n "$(printf '%s' "$L" | tr -d '[:space:]')" ] && ids=$(printf '%s' "$L" | jq -r '(if type == "array" then . elif (type == "object") and ((.data | type) == "array") then .data else error("not a service list") end)[] | select(.kind == "api_key" and ((.hosts // []) | index("api.getdial.ai")) and (.name | test("(?i)dial"))) | .id') || { echo "could not read the OneCLI services; nothing deleted" >&2; exit 1; }; for id in $(printf '%s' "$ids"); do pnpm exec tsx "$OC" vaults services delete "$id" >/dev/null || exit 1; done
 )
 ```
 
-An earlier version of this skill kept unchosen agents away with an OneCLI policy
-rule named `Dial: blocked agents`. The gateway's 1.44 conversion deleted it, so
-nothing is left to remove on the pinned gateway.
+The groups' saved grants of a deleted service are skipped when their next
+session starts. Check with
+`pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts list`.
 
 ## 4. Rebuild and restart the agents
 

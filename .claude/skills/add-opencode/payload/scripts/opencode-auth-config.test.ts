@@ -8,6 +8,39 @@ vi.mock('../setup/gateways/credential-store.js', async () => {
   const { createIronCredentialConnection, ironModelEndpoint } =
     await import('../.claude/skills/add-iron-proxy/scripts/provider-credentials.js');
   const { IronControlRequestError } = await import('../.claude/skills/add-iron-proxy/scripts/control.js');
+  // OneCLI 3's services API, as the SDK exposes it: metadata only on reads.
+  const fakeServices = () => {
+    const op = (name: string, detail: Record<string, unknown> = {}) => {
+      fixture.ops.push({ op: name, ...detail });
+      fixture.writesAtVault = fixture.writes.length;
+      if (fixture.failVault) throw new TypeError('private-transport-detail');
+    };
+    return {
+      async *iterate(vaultId: string) {
+        op('list', { vaultId });
+        if (!fixture.existing) return;
+        const provider =
+          fixture.backend === 'local' ? 'openai' : fixture.backend === 'custom' ? fixture.customProvider : 'openrouter';
+        const host =
+          fixture.oldHost ||
+          (fixture.backend === 'local' ? 'models.example' : fixture.backend === 'custom' ? 'api.openai.com' : 'openrouter.ai');
+        yield { id: 'granted-id', name: `OpenCode ${provider}`, kind: 'api_key', app: null, hosts: [host], version: 1 };
+      },
+      async create(vaultId: string, body: Record<string, unknown>) {
+        op('create', { vaultId, body });
+        return { id: 'created-id' };
+      },
+      async setValue(id: string, value: string, options: unknown) {
+        op('setValue', { id, value, options });
+      },
+      async delete(id: string) {
+        op('delete', { id });
+      },
+      async update(id: string, body: Record<string, unknown>) {
+        op('update', { id, body });
+      },
+    };
+  };
   const ironRequest = async (resource: string, method = 'GET', data?: any) => {
     if (fixture.failVault) throw new IronControlRequestError('Iron unavailable', 503);
     const [kind, action, namespace, id] = resource.split('/');
@@ -67,7 +100,14 @@ vi.mock('../setup/gateways/credential-store.js', async () => {
                 checkIsolation: async () => {},
               }),
           }
-        : { connection: (target: any) => createProviderCredentialConnection(target) }),
+        : {
+            connection: (target: any) =>
+              createProviderCredentialConnection(target, fixture.oneCliRoot, () => ({
+                client: { services: fakeServices() } as any,
+                url: 'https://configured-vault.example',
+                vaultId: 'vault-1',
+              })),
+          }),
     }),
   };
 });
@@ -87,8 +127,8 @@ const fixture = vi.hoisted(() => ({
     allowed: [] as string[],
   },
   writes: [] as Array<[string, string | null]>,
-  requests: [] as RequestInit[],
-  vaultUrls: [] as string[],
+  ops: [] as Array<{ op: string; [key: string]: any }>,
+  oneCliRoot: '',
   textPrompts: [] as string[],
   catalogs: 0,
   customProvider: 'openai',
@@ -186,14 +226,16 @@ vi.mock('child_process', async (original) => ({
 }));
 import { runOpenCodeAuthStep, runOpenCodeSetupAuth } from './opencode-auth.js';
 
+const ops = () => fixture.ops.map((o) => o.op);
+
 beforeEach(() => {
   Object.assign(fixture, {
     gateway: 'onecli',
     gatewayEndpoints: [],
     iron: { root: fixture.iron.root, records: new Map(), values: new Map(), grants: new Set(), allowed: [] },
     writes: [],
-    requests: [],
-    vaultUrls: [],
+    ops: [],
+    oneCliRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-onecli-')),
     textPrompts: [],
     catalogs: 0,
     customProvider: 'openai',
@@ -231,50 +273,20 @@ beforeEach(() => {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (_url: string, request: RequestInit) => {
-      if (String(_url).endsWith('/models')) {
-        fixture.modelRequests.push({
-          request,
-          passwords: fixture.passwords,
-          saved: fixture.requests.filter((r) => ['POST', 'PATCH'].includes(r.method ?? '')).length,
-        });
-        if (fixture.modelFetchError) throw fixture.modelFetchError;
-        if (fixture.failModels) return new Response('Unauthorized', { status: 401 });
-        return new Response(JSON.stringify({ data: [{ id: 'fixture' }] }));
-      }
-      fixture.requests.push(request);
-      fixture.vaultUrls.push(String(_url));
-      fixture.writesAtVault = fixture.writes.length;
-      if (fixture.failVault) throw new Error('private-transport-detail');
-      return new Response(
-        JSON.stringify(
-          request.method === 'GET'
-            ? fixture.existing
-              ? [
-                  {
-                    id: 'granted-id',
-                    name: `OpenCode ${fixture.backend === 'local' ? 'openai' : fixture.backend === 'custom' ? fixture.customProvider : 'openrouter'}`,
-                    type: 'generic',
-                    hostPattern:
-                      fixture.oldHost ||
-                      (fixture.backend === 'local'
-                        ? 'models.example'
-                        : fixture.backend === 'custom'
-                          ? 'api.openai.com'
-                          : 'openrouter.ai'),
-                    scope: 'project',
-                    valueSource: 'inline',
-                    pathPattern: null,
-                    injectionConfig: { headerName: 'Authorization', valueFormat: 'Bearer {value}' },
-                  },
-                ]
-              : []
-            : { id: 'created-id', success: true, preview: 'private-preview' },
-        ),
-      );
+      if (!String(_url).endsWith('/models')) throw new Error(`unexpected request to ${String(_url)}`);
+      fixture.modelRequests.push({
+        request,
+        passwords: fixture.passwords,
+        saved: fixture.ops.filter((o) => ['create', 'setValue'].includes(o.op)).length,
+      });
+      if (fixture.modelFetchError) throw fixture.modelFetchError;
+      if (fixture.failModels) return new Response('Unauthorized', { status: 401 });
+      return new Response(JSON.stringify({ data: [{ id: 'fixture' }] }));
     }),
   );
 });
 afterEach(() => {
+  fs.rmSync(fixture.oneCliRoot, { recursive: true, force: true });
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
@@ -283,8 +295,8 @@ describe('OpenCode auth configuration commit', () => {
   it('vaults before writing only provider-owned defaults and never invokes the global CLI', async () => {
     await runOpenCodeAuthStep();
     expect(fixture.writesAtVault).toBe(0);
-    expect(fixture.requests.map((request) => request.method)).toEqual(['GET', 'GET', 'POST']);
-    expect(JSON.parse(fixture.requests.at(-1)!.body as string).value).toBe('fixture-key');
+    expect(ops()).toEqual(['list', 'list', 'create']);
+    expect(fixture.ops.at(-1)!.body).toMatchObject({ kind: 'api_key', hostPattern: 'openrouter.ai', value: 'fixture-key' });
     expect(fixture.writes).toContainEqual(['OPENCODE_BASE_URL', 'native']);
     expect(fixture.writes.every(([key]) => key.startsWith('OPENCODE_'))).toBe(true);
   });
@@ -298,25 +310,25 @@ describe('OpenCode auth configuration commit', () => {
     fixture.cancelPassword = true;
     await expect(runOpenCodeAuthStep()).rejects.toThrow('cancelled');
     expect(fixture.writes).toEqual([]);
-    expect(fixture.requests.map((request) => request.method)).toEqual(['GET']);
+    expect(ops()).toEqual(['list']);
   });
   it('keeps a blank key and replaces its value while preserving the granted ID', async () => {
     fixture.existing = true;
     fixture.key = '';
     await runOpenCodeAuthStep();
-    expect(fixture.requests.map((request) => request.method)).toEqual(['GET', 'GET']);
+    expect(ops()).toEqual(['list', 'list']);
     fixture.key = 'replacement-fixture';
-    fixture.requests = [];
+    fixture.ops = [];
     await runOpenCodeAuthStep();
-    expect(fixture.requests.map((request) => request.method)).toEqual(['GET', 'GET', 'PATCH']);
-    expect(fixture.vaultUrls.at(-1)).toBe('https://configured-vault.example/v1/secrets/granted-id');
+    expect(ops()).toEqual(['list', 'list', 'setValue']);
+    expect(fixture.ops.at(-1)).toMatchObject({ id: 'granted-id', value: 'replacement-fixture' });
   });
   it.each(['OPENCODE_PROVIDER', 'OPENCODE_MODEL', 'OPENCODE_SMALL_MODEL', 'OPENCODE_BASE_URL', 'OPENCODE_AUTH_MODE'])(
     'refuses an exported %s conflict before requesting or saving credentials',
     async (name) => {
       vi.stubEnv(name, 'conflicting-value');
       await expect(runOpenCodeAuthStep()).rejects.toThrow(`exported ${name}`);
-      expect(fixture.requests).toEqual([]);
+      expect(fixture.ops).toEqual([]);
       expect(fixture.writes).toEqual([]);
       expect(fixture.passwords).toBe(0);
     },
@@ -334,7 +346,7 @@ describe('OpenCode auth configuration commit', () => {
       vi.stubEnv(name, name.includes('MODEL') ? 'openai/another-model' : 'conflicting-value');
       await expect(runOpenCodeAuthStep()).rejects.toThrow(`exported ${name}`);
       expect(fixture.passwords).toBe(0);
-      expect(fixture.requests).toEqual([]);
+      expect(fixture.ops).toEqual([]);
       expect(fixture.modelRequests).toEqual([]);
       expect(fixture.catalogs).toBe(0);
       expect(fixture.writes).toEqual([]);
@@ -351,7 +363,7 @@ describe('OpenCode auth configuration commit', () => {
       vi.stubEnv('OPENCODE_AUTH_MODE', '');
       await runOpenCodeAuthStep();
       expect(fixture.modelRequests).toEqual([]);
-      expect(fixture.requests.map((request) => request.method)).toEqual(['GET', 'GET', 'POST']);
+      expect(ops()).toEqual(['list', 'list', 'create']);
       expect(fixture.writes).toContainEqual(['OPENCODE_MODEL', 'openai/fixture']);
     },
   );
@@ -359,7 +371,7 @@ describe('OpenCode auth configuration commit', () => {
     fixture.backend = 'skip';
     await expect(runOpenCodeSetupAuth()).rejects.toThrow('requires a configured backend');
     expect(fixture.writes).toEqual([]);
-    expect(fixture.requests).toEqual([]);
+    expect(fixture.ops).toEqual([]);
   });
 });
 
@@ -392,7 +404,7 @@ describe('custom endpoint model discovery', () => {
     fixture.backend = 'local';
     fixture.keyless = true;
     await runOpenCodeAuthStep();
-    expect(fixture.requests).toEqual([]);
+    expect(fixture.ops).toEqual([]);
     expect(fixture.passwords).toBe(0);
     expect(fixture.modelRequests[0].request.headers).toBeUndefined();
   });
@@ -402,7 +414,7 @@ describe('custom endpoint model discovery', () => {
     fixture.key = '';
     await runOpenCodeAuthStep();
     expect(fixture.modelRequests).toEqual([]);
-    expect(fixture.requests.map((r) => r.method)).toEqual(['GET', 'GET']);
+    expect(ops()).toEqual(['list', 'list']);
     expect(fixture.writes).toContainEqual(['OPENCODE_MODEL', 'openai/fixture']);
   });
   it('falls back to manual model entry when the guarded catalog fails', async () => {
@@ -416,7 +428,7 @@ describe('custom endpoint model discovery', () => {
     fixture.backend = 'local';
     fixture.cancelModel = true;
     await expect(runOpenCodeAuthStep()).rejects.toThrow('cancelled');
-    expect(fixture.requests.map((r) => r.method)).toEqual(['GET']);
+    expect(ops()).toEqual(['list']);
     expect(fixture.writes).toEqual([]);
   });
 });
@@ -429,23 +441,33 @@ describe('backend authentication changes', () => {
     expect(fixture.textPrompts).toEqual(['OpenCode provider id']);
     expect(fixture.catalogs).toBe(0);
     expect(fixture.passwords).toBe(0);
-    expect(fixture.requests).toEqual([]);
+    expect(fixture.ops).toEqual([]);
     expect(fixture.writes).toEqual([]);
   });
 
-  it.each(['fixture-key', ''])('confirms a local host change and preserves its granted ID (key: %s)', async (key) => {
+  it('confirms a local host change and saves the key again on the new host', async () => {
     fixture.backend = 'local';
     fixture.existing = true;
     fixture.oldHost = 'previous.example';
-    fixture.key = key;
     await runOpenCodeAuthStep();
     expect(fixture.hostConfirmations).toBe(1);
-    expect(fixture.vaultUrls.at(-1)).toMatch(/\/granted-id$/);
-    const patch = JSON.parse(fixture.requests.at(-1)!.body as string);
-    expect(patch.hostPattern).toBe('models.example');
-    if (key) expect(patch.value).toBe(key);
-    else expect(patch).not.toHaveProperty('value');
+    // OneCLI 3 cannot move a key in place: a new service, then the old one goes.
+    expect(ops()).toEqual(['list', 'list', 'create', 'delete', 'update']);
+    expect(fixture.ops[2].body).toMatchObject({ hostPattern: 'models.example', value: 'fixture-key' });
+    expect(fixture.ops[3]).toMatchObject({ id: 'granted-id' });
+    expect(fixture.ops[4]).toMatchObject({ id: 'created-id', body: { name: 'OpenCode openai' } });
     expect(fixture.writes).toContainEqual(['OPENCODE_BASE_URL', fixture.baseUrl]);
+  });
+
+  it('requires the key again for a local host change', async () => {
+    fixture.backend = 'local';
+    fixture.existing = true;
+    fixture.oldHost = 'previous.example';
+    fixture.key = '';
+    await expect(runOpenCodeAuthStep()).rejects.toThrow('API key is required');
+    expect(fixture.hostConfirmations).toBe(1);
+    expect(ops()).toEqual(['list']);
+    expect(fixture.writes).toEqual([]);
   });
 
   it('can move a local OpenAI credential back to the native OpenAI endpoint', async () => {
@@ -455,7 +477,7 @@ describe('backend authentication changes', () => {
     fixture.oldHost = 'previous.example';
     await runOpenCodeAuthStep();
     expect(fixture.hostConfirmations).toBe(1);
-    expect(JSON.parse(fixture.requests.at(-1)!.body as string).hostPattern).toBe('api.openai.com');
+    expect(fixture.ops.find((o) => o.op === 'create')!.body.hostPattern).toBe('api.openai.com');
     expect(fixture.writes).toContainEqual(['OPENCODE_BASE_URL', 'native']);
   });
 
@@ -466,7 +488,7 @@ describe('backend authentication changes', () => {
     fixture.moveHost = outcome !== 'decline';
     fixture.cancelModel = outcome === 'cancel-model';
     await expect(runOpenCodeAuthStep()).rejects.toThrow(outcome === 'decline' ? 'host change cancelled' : 'cancelled');
-    expect(fixture.requests.map((request) => request.method)).toEqual(['GET']);
+    expect(ops()).toEqual(['list']);
     expect(fixture.writes).toEqual([]);
   });
 });
@@ -494,7 +516,7 @@ describe('OpenCode setup with Iron selected', () => {
     expect(storedValues()).toEqual(['fixture-key']);
     expect(fixture.iron.grants.size).toBe(1);
     expect(fixture.iron.allowed).toContain('openrouter.ai');
-    expect(fixture.vaultUrls).toEqual([]);
+    expect(fixture.ops).toEqual([]);
     expect(fixture.gatewayEndpoints).toEqual(['https://openrouter.ai']);
     expect(fixture.writes).toContainEqual(['OPENCODE_PROVIDER', 'openrouter']);
     expect(fixture.writes.every(([key]) => key.startsWith('OPENCODE_'))).toBe(true);
@@ -537,7 +559,7 @@ describe('OpenCode setup with Iron selected', () => {
     expect(storedValues()).toEqual([]);
     expect(fixture.passwords).toBe(0);
     expect(fixture.gatewayEndpoints).toEqual(['https://models.example/v1']);
-    expect(fixture.vaultUrls).toEqual([]);
+    expect(fixture.ops).toEqual([]);
   });
   it('rejects a plaintext local endpoint at the prompt and asks again', async () => {
     fixture.backend = 'local';
@@ -640,7 +662,7 @@ describe('OpenCode setup with Iron selected', () => {
   it('does not fall back to OneCLI or save defaults after an Iron failure', async () => {
     fixture.failVault = true;
     await expect(runOpenCodeSetupAuth()).rejects.toThrow('Iron unavailable');
-    expect(fixture.vaultUrls).toEqual([]);
+    expect(fixture.ops).toEqual([]);
     expect(fixture.passwords).toBe(0);
     expect(fixture.writes).toEqual([]);
     expect(fixture.gatewayEndpoints).toEqual([]);

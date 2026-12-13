@@ -67,9 +67,9 @@ node -e '
 '
 ```
 
-## 5. Vault secret (optional)
+## 5. Vault credential (optional)
 
-The ChatGPT/OpenAI secret in the OneCLI vault grants nothing once the provider is gone. To remove it: `onecli secrets list`, then `onecli secrets delete --id <id>` for the `chatgpt.com` / `api.openai.com` entry.
+The ChatGPT/OpenAI credential in the OneCLI vault does nothing once the provider is gone. To remove it, find the `Codex` service with `pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services list`, then run `pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services delete <service-id>`. Its id under `providers.codex` in `data/onecli/provider-credentials.json` can go too.
 
 ## 6. Rebuild and verify
 

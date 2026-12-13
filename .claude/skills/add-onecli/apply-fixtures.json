@@ -1,42 +1,30 @@
 {
-  "notes": "Conformance fixtures for scripts/skill-conformance.test.ts: shaped fake values only. The `scripts/proxy-check.ts` stub answers proxy_warn/proxy_hint: (1) a local or well-set gateway, no note; (2) a remote gateway that hands agents host.docker.internal, so the note shows. The `scripts/postgres-check.ts` stub answers db_warn/db_hint: quiet in the first two, and (3) a local database still on the compose default, so the note shows.",
+  "notes": "Conformance fixtures for scripts/skill-conformance.test.ts: shaped fake values only. The `scripts/setup.ts` stub answers with the ONECLI status block setup.ts emits: (1) a fresh install that made the owner account, key and NanoClaw vault; (2) a host still on OneCLI 1.x, stopped with gateway_upgrade_required; (3) a OneCLI that already has an owner, stopped with onecli_owner_exists.",
   "scenarios": [
     {
-      "name": "no-warning",
+      "name": "fresh-install",
       "exec": [
         {
-          "match": "scripts/proxy-check.ts",
-          "stdout": "{\"warn\":\"no\",\"hint\":\"none\"}"
-        },
-        {
-          "match": "scripts/postgres-check.ts",
-          "stdout": "{\"warn\":\"no\",\"hint\":\"none\"}"
+          "match": "scripts/setup.ts",
+          "stdout": "=== NANOCLAW SETUP: ONECLI ===\nINSTALLED: true\nONECLI_URL: http://127.0.0.1:10256\nONECLI_VERSION: 3.3.1\nDASHBOARD: http://127.0.0.1:10254\nVAULT: NanoClaw (vault_fixture01)\nCONSOLE_LOGIN_HINT: Sign in to the OneCLI dashboard at http://127.0.0.1:10254 with the email and password in data/onecli/console-login.json.\nSTATUS: success\nLOG: logs/setup.log\n=== END ===\n"
         }
       ]
     },
     {
-      "name": "remote-gateway-sends-agents-home",
+      "name": "gateway-upgrade-required",
       "exec": [
         {
-          "match": "scripts/proxy-check.ts",
-          "stdout": "{\"warn\":\"yes\",\"hint\":\"The remote OneCLI gateway tells agents to use the proxy host.docker.internal:10255, their own machine, so model calls will hang with no reply. On the gateway host, set GATEWAY_BASE_URL=gw.example.com:10255 in ~/.onecli/.env and recreate the onecli container.\"}"
-        },
-        {
-          "match": "scripts/postgres-check.ts",
-          "stdout": "{\"warn\":\"no\",\"hint\":\"none\"}"
+          "match": "scripts/setup.ts",
+          "stdout": "=== NANOCLAW SETUP: ONECLI ===\nSTATUS: failed\nLOG: logs/setup.log\nINSTALLED: true\nERROR: gateway_upgrade_required\nLEGACY_GRANTS: data/onecli/legacy-grants.json\nHINT: This host runs OneCLI 1.x or 2.x; NanoClaw needs OneCLI 3.3.1. Follow docs/onecli-upgrades.md, section 2 (Upgrading from OneCLI 1.x or 2.x), then run setup again.\n=== END ===\n"
         }
       ]
     },
     {
-      "name": "database-on-default-password",
+      "name": "owner-exists",
       "exec": [
         {
-          "match": "scripts/proxy-check.ts",
-          "stdout": "{\"warn\":\"no\",\"hint\":\"none\"}"
-        },
-        {
-          "match": "scripts/postgres-check.ts",
-          "stdout": "{\"warn\":\"yes\",\"hint\":\"OneCLI's database still accepts the default password, so any agent container can log in to it. Save the settings OneCLI runs with in ~/.onecli/.env, then run: pnpm exec tsx .claude/skills/add-onecli/scripts/postgres-password.ts\"}"
+          "match": "scripts/setup.ts",
+          "stdout": "=== NANOCLAW SETUP: ONECLI ===\nSTATUS: failed\nLOG: logs/setup.log\nINSTALLED: true\nERROR: onecli_owner_exists\nHINT: This OneCLI already has an owner. Sign in at http://127.0.0.1:10254, open Settings > API keys, make a key with Manage and Approve and no expiry, then run setup again with NANOCLAW_ONECLI_API_TOKEN=<that key> in the environment.\n=== END ===\n"
         }
       ]
     }

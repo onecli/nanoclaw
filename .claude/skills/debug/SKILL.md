@@ -150,13 +150,13 @@ Messages marked delivered with a null `platform_message_id` are not automaticall
 
 A spawned container that exits without writing to `outbound.db` shows up in `logs/nanoclaw.log` as a `Container exited` line with a non-zero `code`, often preceded by streamed `container=<folder>` stderr (at debug level).
 
-**Authentication errors:** secrets are injected per request by the OneCLI gateway — none are passed in env vars or chat context. Check the error code before the status: when the gateway injected nothing it keeps the upstream status (401, 403, or 400) and adds a code. `access_restricted` ("credentials exist in OneCLI but this agent does not have access") means that secret is not attached to the agent group's OneCLI agent; `credential_not_found` or `app_not_connected` means no stored secret matched the request (none for that host, or one limited to another path). A `401` with none of these codes comes from the API itself and means the stored value is wrong or expired. NanoClaw attaches only the group's model credential, on each spawn; a tool secret is attached to the groups chosen when the skill that added it ran:
+**Authentication errors:** keys are injected per request by the OneCLI gateway. None are passed in env vars or chat context. Check the `error` code in the response body before the status: the gateway keeps the service's own status (400, 401 or 403). `no_service` means the vault has nothing for that host. `not_in_session` means the vault has it but the agent group's session was not given it. `permission_not_set` or `permission_never` means the service's level gives agents nothing. `manual_approval_denied` means a person refused the call. `service_needs_reconnect` or `credential_unavailable` means the stored sign-in or key stopped working. `session_over` or `session_paused` means someone ended or paused the group's session in the dashboard (an ended one is replaced on the group's next spawn). A `401` with none of these codes comes from the service itself: the stored value is wrong or expired. Each group's session gets its provider's model key on each spawn. Any other key or app is given to the groups chosen when the skill that added it ran:
 ```bash
-onecli agents list --max 0                                           # find the agent: identifier = agent group id
-onecli agents grants list --id <agent-id>                            # the secrets it holds
-onecli agents grants attach-secret --id <agent-id> --secret-id <id>  # attach the missing one
+pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts list                                   # groups, their sessions and grants, and the vault's services
+pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts add <service> --group <agent-group-id>  # give the missing one
+pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts level <service> allow                  # for permission_not_set / permission_never
 ```
-If the gateway itself is unreachable, the container runner refuses to spawn (`OneCLI gateway not applied — refusing to spawn container without credentials` in the host log). Confirm the gateway is up at `http://127.0.0.1:10254`. If it isn't, follow [Repairing the gateway](#repairing-the-gateway).
+If the gateway is unreachable, the container runner refuses to spawn and the host log says the gateway session is unavailable. Confirm the OneCLI API answers at `http://127.0.0.1:10256/v1/health` (the gateway itself listens on 10255, the dashboard on 10254). If it doesn't, follow [Repairing the gateway](#repairing-the-gateway).
 
 **MCP server failures:** a misconfigured MCP server can abort the agent run. Look for MCP initialization errors in the streamed container stderr (`LOG_LEVEL=debug`).
 
@@ -290,8 +290,8 @@ docker info &>/dev/null && echo "OK" || echo "NOT RUNNING - start Docker Desktop
 echo -e "\n2. Agent image exists?"
 docker run --rm --entrypoint /bin/echo nanoclaw-agent:latest "OK" 2>/dev/null || echo "MISSING - run ./container/build.sh"
 
-echo -e "\n3. OneCLI gateway reachable?"
-curl -fsS http://127.0.0.1:10254/ >/dev/null 2>&1 && echo "OK" || echo "CHECK - gateway not responding on 127.0.0.1:10254"
+echo -e "\n3. OneCLI API reachable?"
+curl -fsS http://127.0.0.1:10256/v1/health >/dev/null 2>&1 && echo "OK" || echo "CHECK - OneCLI API not responding on 127.0.0.1:10256"
 
 echo -e "\n4. Central DB present?"
 [ -f data/v2.db ] && echo "OK" || echo "MISSING - run setup"

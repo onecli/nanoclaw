@@ -1,13 +1,13 @@
 ---
 name: add-vercel
-description: Add Vercel deployment capability to NanoClaw agents. Installs the Vercel CLI in agent containers and sets up OneCLI credential injection for api.vercel.com. Use when the user wants agents to deploy web applications to Vercel.
+description: Add Vercel deployment capability to NanoClaw agents. Installs the Vercel CLI in agent containers and grants the Vercel app connected in OneCLI to the agent groups you choose. Use when the user wants agents to deploy web applications to Vercel.
 ---
 
 # Add Vercel
 
-This skill gives NanoClaw agents the ability to deploy web applications to Vercel. It installs the Vercel CLI in agent containers and configures OneCLI to inject Vercel credentials automatically.
+This skill gives NanoClaw agents the ability to deploy web applications to Vercel. It installs the Vercel CLI in agent containers and gives the groups you choose the Vercel app connected in OneCLI, which injects the credential.
 
-**Principle:** Do the work — don't tell the user to do it. Only ask for their input when it genuinely requires manual action (pasting a token).
+**Principle:** Do the work — don't tell the user to do it. Only ask for their input when it genuinely requires manual action (connecting Vercel in the OneCLI dashboard).
 
 ## Phase 1: Pre-flight
 
@@ -23,13 +23,7 @@ If `INSTALLED`, skip to Phase 3 (Configure Credentials).
 
 ### Check prerequisites
 
-Verify OneCLI is working (required for credential injection):
-
-```bash
-onecli version 2>/dev/null && echo "ONECLI_OK" || echo "ONECLI_MISSING"
-```
-
-If `ONECLI_MISSING`, tell the user to run `/init-onecli` first, then retry `/add-vercel`. Stop here.
+OneCLI 3 must be set up for this install (`/add-onecli`); Phase 3 checks it before anything is written.
 
 ## Phase 2: Install Container Skill
 
@@ -47,104 +41,63 @@ head -5 container/skills/vercel-cli/SKILL.md
 
 ## Phase 3: Configure Credentials
 
-### Check the OneCLI gateway first
+### Check OneCLI first
 
-The Vercel secret reaches only the groups it is attached to, through OneCLI agent grants. On an older gateway a saved secret reaches every agent and the attach step fails, so check the gateway and CLI before asking for a token or saving one. It reads only:
+Vercel reaches only the agent groups it is granted to. Check that OneCLI 3 is set up for this install, with its vault and the onecli 3 CLI, before connecting or granting anything. It reads only:
 
 ```bash
 sh .claude/skills/add-onecli/scripts/check-grants-gateway.sh /add-vercel
 ```
 
-If it fails, show the user the message as it is and stop: do not ask for the token or save it, and do not attach it to agents by hand.
+If it fails, show the user the message as it is and stop: do not connect Vercel or grant it to agents by hand.
 
-### Check if Vercel credential already exists
+### Check if Vercel is already connected
 
-```bash
-onecli secrets list --max 0 2>/dev/null | jq -r '(if type == "array" then . else .data end)[] | select(.hostPattern == "api.vercel.com") | "\(.id)  \(.name)  created \(.createdAt)"'
-```
-
-If a Vercel credential already exists, skip to [Attach the secret to the groups that use Vercel](#attach-the-secret-to-the-groups-that-use-vercel): a re-run still asks which groups get it.
-
-### Set up Vercel API credential
-
-The agent needs a Vercel personal access token. Tell the user:
-
-> I need your Vercel personal access token. Go to https://vercel.com/account/tokens and create one with these settings:
->
-> - **Token name:** `nanoclaw` (or any name you'll recognize)
-> - **Scope:** "Full Account" — the agent needs to create projects, deploy, and manage domains
-> - **Expiration:** "No expiration" recommended (avoids credential rotation), or pick a date if your security policy requires it
->
-> After creating the token, copy it — you'll only see it once.
-
-Once the user provides the token, add it to OneCLI from a file in a private temporary directory. Never put the token in a shell command: any local user can read a running command's text with `ps`. Make the directory:
+Vercel is an app in OneCLI 3: it is connected on the vault's page in the dashboard, not saved as a key. List the vault's Vercel services:
 
 ```bash
-mktemp -d "${TMPDIR:-/tmp}/nanoclaw-vercel-token.XXXXXX"
+pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services list | jq -r '(if type == "array" then . else .data end)[] | select(.app == "vercel" or ((.hosts // []) | index("api.vercel.com"))) | "\(.id)  \(.name)  \(.kind)"'
 ```
 
-Write the token, and nothing else, to `token` in the printed directory with your file-writing tool, not a shell command. Then put the directory in `D` and run the block right away. If you are not going to run it (the user stops, or the token was wrong), delete the directory with `rm -rf` first. OneCLI's own output is dropped, since a gateway error can quote the token. The block also clears a directory of yours that an earlier run left more than 10 minutes ago, when it stopped before this step:
+If one is listed, skip to [Grant Vercel to the groups that use it](#grant-vercel-to-the-groups-that-use-it): a re-run still asks which groups get it.
 
-```bash
-(
-D="<directory printed by mktemp -d>"
-trap 'rm -rf "$D"; find -H "${TMPDIR:-/tmp}" -maxdepth 1 -name "nanoclaw-vercel-token.*" -user "$(id -u)" -mmin +10 -exec rm -rf {} + 2>/dev/null' EXIT
-onecli secrets create \
-  --name "Vercel API Token" \
-  --type generic \
-  --file "$D/token" \
-  --host-pattern "api.vercel.com" \
-  --header-name "Authorization" \
-  --value-format "Bearer {value}" >/dev/null 2>&1 \
-  || { echo "OneCLI did not save the token: check that onecli secrets list works, then ask for the token again" >&2; exit 1; }
-)
-```
+### Connect Vercel
 
-Verify:
+Tell the user:
 
-```bash
-onecli secrets list --max 0 | jq -r '(if type == "array" then . else .data end)[] | select(.hostPattern == "api.vercel.com") | "\(.id)  \(.name)  created \(.createdAt)"'
-```
+> Open the OneCLI dashboard (`ONECLI_CONSOLE_URL` in `.env`), go to the NanoClaw vault, and connect Vercel. Sign in with the Vercel account the agents should deploy with. Tell me when it shows as connected.
 
-### Attach the secret to the groups that use Vercel
+Never ask for a Vercel token in the chat, and never put one in `.env`, a command's arguments, or the container environment. When the user confirms, run the list command above again and check that Vercel shows up.
 
-A OneCLI agent receives only the secrets attached to it, and NanoClaw gives a group only its model credential on its own. List the agent groups and ask the user which ones should be able to deploy to Vercel:
+### Grant Vercel to the groups that use it
+
+A NanoClaw agent group's OneCLI session holds only its model key and the services granted to it. List the agent groups and ask the user which ones should be able to deploy to Vercel:
 
 ```bash
 ncl groups list --json --limit 100000 | jq -r '.data[] | "\(.id)  \(.name)"'
 ```
 
-Put the chosen group ids, comma-separated, in `VERCEL_GROUPS` and run the block. If OneCLI holds more than one Vercel token, the block lists them (id, name, creation time) and stops: ask the user which one they saved and put its id in `VERCEL_SECRET`. The block attaches the Vercel secret to each chosen group's OneCLI agent, creating the agent for a group that has not run yet (NanoClaw adds its model credential on its first spawn). Attaching adds this one secret and leaves each agent's other grants alone; other groups, and groups created later, do not get it:
+Grant the Vercel service (its id from the list above, or its name when the vault has one) to each chosen group. A group that has not run yet gets it with its first session; other groups, and groups created later, do not get it:
 
 ```bash
-(
-VERCEL_GROUPS="<agent-group-id>,<agent-group-id>"
-VERCEL_SECRET=""
-L=$(onecli secrets list --max 0) && [ -n "$(printf '%s' "$L" | tr -d '[:space:]')" ] || { echo "could not list OneCLI secrets" >&2; exit 1; }
-T=$(printf '%s' "$L" | jq -c '[(if type == "array" then . else .data end)[] | select(.hostPattern == "api.vercel.com") | {id, name, createdAt}]') || { echo "could not read the OneCLI secret list" >&2; exit 1; }
-if [ -n "$VERCEL_SECRET" ]; then
-  S=$(printf '%s' "$T" | jq -r --arg s "$VERCEL_SECRET" '.[] | select(.id == $s) | .id'); [ -n "$S" ] || { echo "'$VERCEL_SECRET' is not a Vercel token in OneCLI" >&2; exit 1; }
-else
-  case "$(printf '%s' "$T" | jq length)" in
-    0) echo "no Vercel token in OneCLI yet: save it with the command above first" >&2; exit 1 ;;
-    1) S=$(printf '%s' "$T" | jq -r '.[0].id') ;;
-    *) echo "more than one Vercel token in OneCLI:" >&2; printf '%s' "$T" | jq -r '.[] | "  \(.id)  \(.name)  created \(.createdAt)"' >&2
-       echo "set VERCEL_SECRET to the one to attach (check its name and time; ask if unsure) and run this again" >&2; exit 1 ;;
-  esac
-fi
-G=$(ncl groups list --json --limit 100000) || { echo "could not list agent groups; is the NanoClaw host running?" >&2; exit 1; }
-AG=$(onecli agents list --max 0 | jq -ce 'if type == "array" then . else .data end | arrays') || { echo "could not list OneCLI agents" >&2; exit 1; }
-for gid in $(printf '%s' "$VERCEL_GROUPS" | tr ',' ' '); do
-  gname=$(printf '%s' "$G" | jq -r --arg g "$gid" '.data[] | select(.id==$g) | .name'); [ -n "$gname" ] || { echo "unknown agent group '$gid'; see: ncl groups list" >&2; exit 1; }
-  aid=$(printf '%s' "$AG" | jq -r --arg g "$gid" '.[] | select(.identifier==$g) | .id')
-  [ -n "$aid" ] || aid=$(onecli agents create --name "$gname" --identifier "$gid" | jq -r '.id // empty'); [ -n "$aid" ] || { echo "could not create a OneCLI agent for $gname ($gid)" >&2; exit 1; }
-  onecli agents grants attach-secret --id "$aid" --secret-id "$S" >/dev/null || { echo "could not attach the Vercel secret to $gname ($gid)" >&2; exit 1; }
-  echo "Vercel attached to $gname ($gid)"
-done
-)
+pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts add <vercel-service-id> --group <agent-group-id> --group <agent-group-id>
 ```
 
-To add a group later, run the block again with its id. To take Vercel away from one group: `onecli agents grants detach-secret --id <agent-id> --secret-id <vercel-secret-id>`. Check one agent with `onecli agents grants list --id <agent-id>`. This needs a OneCLI gateway with the grants API (1.44 or later; see `/add-onecli`).
+To take Vercel away from a group: `pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts remove <vercel-service-id> --group <agent-group-id>`. `grant.ts list` shows which groups hold it.
+
+### Choose what agents may do
+
+What agents may do with Vercel is set on the service, for every group that holds it, and each of the app's tools has its own level: `allow`, `ask` (the gateway holds each call, and NanoClaw sends an approval card to the group's chat) or `never`. Show the user the current levels:
+
+```bash
+pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts level <vercel-service-id>
+```
+
+Deploying publishes to the internet. Offer `ask` for the tools that deploy or change projects and domains, and set what the user picks, for example:
+
+```bash
+pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts level <vercel-service-id> allow --tool <tool>=ask
+```
 
 ## Phase 4: Ensure Vercel CLI in Container Image
 

@@ -7,7 +7,7 @@
  *   1. resolveSecretInput + classifyCredential — turn an OpenClaw config
  *      credential (plain string, "${ENV}" template, or SecretRef object) into
  *      a resolved value plus a routing decision: container-facing credentials
- *      go to the OneCLI vault (a `secrets create` plan); host-side channel
+ *      go to the OneCLI vault (a `vaults services add` plan); host-side channel
  *      tokens stay in `.env` (the NanoClaw host process reads them to connect
  *      to the messaging platform). Credentials are never threaded into a
  *      container via env vars.
@@ -122,29 +122,29 @@ export function maskCredential(value: string): string {
  * Where a resolved credential belongs in NanoClaw v2.
  *
  *   - 'vault'   → a container-facing credential the agent uses for outbound
- *                 HTTPS (Anthropic, OpenAI, etc.). It goes to the OneCLI Agent
- *                 Vault, which injects it per-request — never into the
- *                 container env. The plan field carries the `onecli secrets
- *                 create` argument set.
+ *                 HTTPS (Anthropic, OpenAI, etc.). It goes to this install's
+ *                 OneCLI vault as an LLM key, which the gateway injects per
+ *                 request, never into the container env. The plan field
+ *                 carries the `onecli vaults services add` arguments.
  *   - 'env'     → a host-side channel token (Telegram/Discord/Slack bot
  *                 tokens). The NanoClaw *host* process reads it from `.env` to
  *                 connect to the messaging platform; it never enters a
  *                 container, so the vault is not involved.
  */
 export interface VaultPlan {
-  /** `onecli secrets create --name` */
+  /** `onecli vaults services add --name` */
   name: string;
-  /** `onecli secrets create --type` — 'anthropic' or 'api_key'. */
-  type: 'anthropic' | 'api_key';
-  /** `onecli secrets create --host-pattern` — the API host the agent calls. */
-  hostPattern: string;
+  /** `onecli vaults services add --provider`: the key is an LLM key. */
+  provider: 'anthropic' | 'openai';
+  /** The API host the agent calls, which the gateway injects the key into. */
+  host: string;
 }
 
 export interface CredentialDestination {
   destination: 'vault' | 'env';
   /** For 'env' destinations: the NanoClaw .env variable name. */
   envVar?: string;
-  /** For 'vault' destinations: the `onecli secrets create` plan. */
+  /** For 'vault' destinations: the `onecli vaults services add` plan. */
   plan?: VaultPlan;
 }
 
@@ -154,8 +154,8 @@ export interface CredentialDestination {
  * Anthropic auth profile, an OpenAI plugin key).
  */
 const VAULT_CREDENTIALS: Record<string, VaultPlan> = {
-  anthropic: { name: 'Anthropic', type: 'anthropic', hostPattern: 'api.anthropic.com' },
-  openai: { name: 'OpenAI', type: 'api_key', hostPattern: 'api.openai.com' },
+  anthropic: { name: 'Anthropic', provider: 'anthropic', host: 'api.anthropic.com' },
+  openai: { name: 'OpenAI', provider: 'openai', host: 'api.openai.com' },
 };
 
 /**

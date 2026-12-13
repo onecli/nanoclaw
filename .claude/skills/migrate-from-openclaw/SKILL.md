@@ -44,7 +44,7 @@ OpenClaw and NanoClaw v2 differ structurally. Keep these in mind throughout:
   live under `groups/<folder>/memory/`. The provider project document is
   composed at spawn and must not be edited.
 - **Credentials.** Container-facing API credentials (Anthropic, OpenAI, …) are
-  held in the OneCLI Agent Vault and injected per request — never in container
+  held in the OneCLI vault and injected per request — never in container
   env vars. Host-side channel tokens (Telegram/Discord/Slack bot tokens) stay
   in `.env`; the NanoClaw host process reads them to connect to the platform.
 - **Access control.** Per messaging group `unknown_sender_policy` plus
@@ -376,14 +376,14 @@ Find the agent's model credentials in OpenClaw. Check, in order:
 2. `<STATE_DIR>/.env` — `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`.
 3. Config `models.providers` — Anthropic provider `apiKey`.
 
-These are container-facing, so they go to the OneCLI vault. Do **not** write
-them to `.env` or thread them into a container. Register each in the vault
-from a private temporary file, never with `--value`: on the command line any
-local user can read the key with `ps`. Fill the file straight from its source
-(for example `jq -r '.profiles["anthropic:<identifier>"].key'
-<STATE_DIR>/auth-profiles.json`) so the value never lands in the chat
-transcript either. OneCLI's own output is dropped, since a gateway error can
-quote the key:
+These are container-facing, so they go to this install's OneCLI vault. Do
+**not** write them to `.env` or thread them into a container. Save each through
+the `/add-onecli` wrapper, which reads the key from standard input and names the
+install's vault, never from an argument: on the command line any local user can
+read the key with `ps`. Fill it straight from its source (for example
+`jq -r '.profiles["anthropic:<identifier>"].key' <STATE_DIR>/auth-profiles.json`)
+so the value never lands in the chat transcript either. OneCLI's own output is
+dropped, since an API error can quote the key:
 
 ```bash
 (
@@ -391,19 +391,27 @@ D=$(mktemp -d) || exit 1
 trap 'rm -rf "$D"' EXIT
 jq -er '<path to the key>' <source file> > "$D/key" 2>/dev/null \
   || { echo "no key at that path in that file" >&2; exit 1; }
-onecli secrets create --name Anthropic --type anthropic \
-  --file "$D/key" --host-pattern api.anthropic.com >/dev/null 2>&1 \
-  || { echo "OneCLI did not save the key: check that onecli secrets list works, then retry" >&2; exit 1; }
+pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services add \
+  --provider anthropic --name Anthropic < "$D/key" >/dev/null 2>&1 \
+  || { echo "OneCLI did not save the key: check that the add-onecli onecli.ts vaults services list works, then retry" >&2; exit 1; }
 )
 ```
 
-For other container-facing keys discovered in plugins (e.g. OpenAI), the same
-way with `--name OpenAI --type api_key --host-pattern api.openai.com`.
+A group running Claude gets the `Anthropic` key with its OneCLI session on its
+next spawn: NanoClaw adopts the model key its setup saves by that name. For
+other container-facing keys discovered in plugins (e.g. OpenAI), save them the
+same way with `--provider openai --name OpenAI`, then give the key to the
+agent groups that use it, which new groups do not get on their own:
 
-Run it on the user's behalf; confirm with `onecli secrets list`.
+```bash
+pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts add OpenAI --group <agent-group-id>
+```
+
+Run them on the user's behalf; confirm with
+`pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services list`.
 
 **Caveats:** `keyRef`/`tokenRef` with `source:"exec"` or `source:"file"` can't
-be auto-extracted — ask the user to paste it. Then, as in `/add-vercel`, run
+be auto-extracted — ask the user to paste it. Then run
 `mktemp -d`, write the value to `key` in that directory with your file-writing
 tool (never a shell command), and run the block right away with `D` set to it
 and no `jq` line. If you will not run it, delete the directory with `rm -rf`
@@ -412,7 +420,7 @@ past expiry, warn that the token may need refreshing; the user can run
 `claude setup-token` and register the fresh token.
 
 If OneCLI isn't installed yet, defer this: tell the user that during `/setup`
-(or `/init-onecli`) they'll register the Anthropic credential, and note the
+(or `/add-onecli`) they'll register the Anthropic credential, and note the
 discovered profile in `migration-state.md` so it isn't lost.
 
 > There is no supported `.env`-credentials opt-out anymore: the session spec's

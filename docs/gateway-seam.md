@@ -159,7 +159,8 @@ Core validates identity, session ownership, freshness, expiry, and bridge health
 before approving. Network restrictions and credential grants still apply. Native
 gateway denials must not be converted into default holds. Native explicit approval
 rules use `policy`; gateways that already permit model traffic need not fabricate
-an approval event. OneCLI's native approval events are explicit policy holds;
+an approval event. OneCLI's native approval events are explicit policy holds
+(a call to a service whose level is `ask`);
 Iron's generic network holds are default holds.
 
 ## What core owns
@@ -302,8 +303,8 @@ translating the caller's description into its own native record.
 gateway owns the whole description: it derives the host from the provider's
 `modelEndpoints`, picks the record name and type, and receives the provider's
 native login file, which it stores in whatever shape its own refresh
-understands. Codex uses this path; its OAuth file is stored verbatim by OneCLI
-and parsed by Iron.
+understands. Codex uses this path; OneCLI 3 stores its OAuth file as the
+sign-in of an `openai` model key (`llm_key`), and Iron parses it.
 
 **Caller-described** — `connection(target)`. For a provider whose credential
 cannot be named by the provider alone. OpenCode is the case in point: one
@@ -338,8 +339,8 @@ an entry that changed since `find()`.
 OpenAI's ChatGPT subscription login — refresh at a public token endpoint with a
 public client id, a bearer access token, and an account id the gateway presents
 in its own header — and nothing else. The seam names that profile rather than
-describing OAuth in general; a gateway rejects any other profile. OneCLI stores
-it as its native `openai` record, re-encoding OpenCode's parsed login into the
+describing OAuth in general; a gateway rejects any other profile. OneCLI 3 stores
+it as an `openai` model key (`llm_key`) sign-in, re-encoding OpenCode's parsed login into the
 Codex file shape that record expects. Iron stores it as a token broker plus a
 separate account-header secret. Parsing a provider's own login file stays in
 the provider; converting to a gateway's storage format stays in the gateway.

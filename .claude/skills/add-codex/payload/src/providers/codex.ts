@@ -13,12 +13,12 @@
  *     across sessions so thread metadata and config.toml survive respawns.
  *
  * Credentials: NONE here — v2's invariant is that containers never receive
- * raw API keys; OneCLI is the sole credential path. The OpenAI key (or
- * ChatGPT token) lives in the OneCLI vault with an api.openai.com /
- * chatgpt.com host pattern; codex's traffic already rides the gateway proxy
- * (every spawn applies it — see container-runner.ts), which injects the real
- * credential in flight. The container only ever sees the `onecli-managed`
- * placeholder. Model/effort come from container_config (`ncl groups config
+ * raw API keys; the gateway is the sole credential path. With OneCLI 3 the
+ * OpenAI key or ChatGPT sign-in is an `openai` llm_key service in the
+ * install's vault, granted to the group's agent session. Codex's traffic
+ * already rides the gateway proxy (every spawn applies it, see
+ * container-runner.ts), which injects the real credential in flight. The
+ * container only ever sees the gateway's login stand-in. Model/effort come from container_config (`ncl groups config
  * update --model/--effort`), not env.
  *
  * Memory and exchange archiving are NOT handled here either. The shared
@@ -44,7 +44,8 @@ registerProviderContainerConfig(
     // Per-group codex state (config.toml, thread metadata).
     const codexDir = path.join(DATA_DIR, 'v2-sessions', ctx.agentGroupId, '.codex-shared');
     fs.mkdirSync(codexDir, { recursive: true });
-    // OneCLI bind-mounts its auth stub at ~/.codex/auth.json, nested inside
+    // The OneCLI adapter bind-mounts its Codex login stand-in (from
+    // GET /v1/credential-stubs/codex) at ~/.codex/auth.json, nested inside
     // this dir mount — Docker on macOS can't create a missing mountpoint file
     // inside a virtiofs bind mount (runc: "mountpoint is outside of rootfs",
     // exit 125), so it must exist before first spawn. Re-created here per
@@ -62,9 +63,8 @@ registerProviderContainerConfig(
     // above and coexist with the shared-skill symlinks it creates.
     materializeTemplateSkills(ctx.agentGroupId, path.join(ctx.groupDir, '.agents', 'skills'));
 
-    // No credential env here — OneCLI's container-config drives auth end to
-    // end: the gateway serves a sentinel auth.json stub into ~/.codex for
-    // BOTH auth modes (ChatGPT subscription and API key) and swaps the real
+    // No credential env here. The gateway adapter drives auth end to end:
+    // OneCLI mounts a stand-in auth.json into ~/.codex for BOTH auth modes (ChatGPT subscription and API key) and swaps the real
     // credential on the wire. Note the runner's CODEX_ENV_ALLOWLIST
     // deliberately strips OPENAI_API_KEY from the codex process env — auth
     // never rides env vars, only the stub. Duplicating any of it here would

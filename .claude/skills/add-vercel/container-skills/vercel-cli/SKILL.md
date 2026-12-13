@@ -19,7 +19,7 @@ Before any Vercel operation, verify auth:
 vercel whoami --token placeholder
 ```
 
-If this fails with an auth error, ask the user to add a Vercel token to OneCLI. They can create one at https://vercel.com/account/tokens and register it via `onecli secrets create` on the host. Once added, retry `vercel whoami`.
+If this fails with an auth error, read the gateway's error code. `no_service` means Vercel is not connected in OneCLI, and `not_in_session` means this agent group was not given it: show the user the `connect_url` or `manage_url` from the error as a bare URL on its own line, and ask them to connect Vercel in the OneCLI dashboard or run `/add-vercel` on the host. `permission_never` or `manual_approval_denied` means the call was refused: do not retry it. Never ask for a Vercel token. Once fixed, retry `vercel whoami`.
 
 ## Deploying
 
@@ -95,7 +95,7 @@ echo "value" | vercel env add VAR_NAME production --token placeholder
 | `Error: Rate limited` | Wait and retry. Don't loop — report to user |
 | `Error: You have reached your project limit` | User needs to upgrade Vercel plan or delete unused projects |
 | `ENOTFOUND api.vercel.com` | Network issue. Check proxy connectivity |
-| Auth error after `vercel whoami` | Credential may be expired. Ask the user to refresh the Vercel token in OneCLI |
+| Auth error after `vercel whoami` | The Vercel connection may need reconnecting (`service_needs_reconnect`). Ask the user to reconnect Vercel in the OneCLI dashboard |
 
 ## Building Websites — Delegate to Frontend Engineer
 

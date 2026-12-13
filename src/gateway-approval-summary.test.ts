@@ -72,3 +72,22 @@ it('shows the cut marker and the left-out count on the card', () => {
   expect(card.question).toMatch(/\*F0:\* c+ … \d+ more characters not shown\n/);
   expect(card.question).toContain('\n… 1 more field not shown\n');
 });
+
+it('reads only action and label/value rows from a OneCLI 3.x summary', () => {
+  // OneCLI 3.x adds kind, subject, bulk and per-row url; they are display hints
+  // the shared renderer does not use, so they never reach the card.
+  const summary = normalizeGatewayApprovalSummary(request, {
+    action: 'Send email',
+    kind: 'email',
+    subject: { before: 'Update ', record: 'Contact Dana', after: '' },
+    bulk: { records: [] },
+    details: [{ label: 'To', value: 'a@b.test', url: 'https://example.test/r/1' }],
+  } as unknown as Parameters<typeof normalizeGatewayApprovalSummary>[1]);
+  expect(summary).toStrictEqual({
+    agent: 'Nano',
+    action: 'Send email',
+    resource: 'POST api.example.test/issues/1/comments',
+    reason: 'The gateway policy requires human approval for this request.',
+    details: [{ label: 'To', value: 'a@b.test' }],
+  });
+});

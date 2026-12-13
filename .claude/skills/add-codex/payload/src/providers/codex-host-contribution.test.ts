@@ -105,7 +105,7 @@ describe('codex host contribution against real core', () => {
     // Per-group codex state dir exists and is mounted RW at ~/.codex.
     const codexShared = path.join(DATA_DIR, 'v2-sessions', ag.id, '.codex-shared');
     expect(fs.existsSync(codexShared)).toBe(true);
-    // OneCLI's auth-stub mountpoint is pre-created — on macOS Docker can't
+    // The OneCLI adapter's Codex login stand-in mountpoint is pre-created — on macOS Docker can't
     // create a missing file mountpoint inside a virtiofs dir mount (exit 125
     // on first spawn). Red here = the pre-create line was dropped.
     expect(fs.existsSync(path.join(codexShared, 'auth.json'))).toBe(true);

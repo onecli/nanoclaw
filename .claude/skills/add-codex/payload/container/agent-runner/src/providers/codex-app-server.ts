@@ -80,7 +80,7 @@ export function normalizeCodexEffort(effort: string | undefined): CodexReasoning
 }
 
 // Codex runs unrestricted inside the container. NanoClaw's container isolation and
-// the OneCLI allow-list are the security boundary — not Codex's own sandbox/approval
+// the gateway's vault grants are the security boundary — not Codex's own sandbox/approval
 // primitives (which can't run here anyway: workspace-write/read-only need user
 // namespaces, which the agent containers deny). Both are hardcoded as instance-level
 // defaults in config.toml; threads and turns inherit them, never override them.

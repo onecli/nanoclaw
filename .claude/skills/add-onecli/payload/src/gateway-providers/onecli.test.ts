@@ -1,906 +1,1012 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
+
+import type { Approval } from '@onecli-sh/sdk';
 
 import type { GatewayApprovalRequest, GatewaySessionInput } from './gateway-provider-registry.js';
+import type { SessionRecord } from './onecli-sessions.js';
 
-const sdk = vi.hoisted(() => ({
-  ensureAgent: vi.fn(async (_input: { name: string; identifier: string }) => ({ created: false })),
-  getContainerConfig: vi.fn(async () => ({
-    env: { HTTPS_PROXY: 'http://host.docker.internal:15001' },
-    caCertificate: 'fixture-ca',
-    caCertificateContainerPath: '/tmp/onecli-ca.pem',
-  })),
-  startApproval: vi.fn(),
-  manualApproval: undefined as undefined | ((request: Record<string, unknown>) => Promise<'approve' | 'deny'>),
-  stopApproval: vi.fn(),
-}));
+// An in-memory OneCLI 3: one vault's services, its agent sessions, and its held calls.
+const api = vi.hoisted(() => {
+  type FakeSession = { id: string; token: string; name: string; vaultId: string; services: string[] };
+  return {
+    services: [] as Array<{ id: string; name: string; app: string | null; hosts: string[]; vaultId: string }>,
+    sessions: new Map<string, FakeSession>(),
+    /** Token -> error code the token's own calls answer with (e.g. session_over). */
+    tokenErrors: new Map<string, { status: number; code: string }>(),
+    clients: [] as Array<{ key?: string; url?: string }>,
+    create: vi.fn(),
+    get: vi.fn(),
+    addService: vi.fn(),
+    sandbox: vi.fn(),
+    status: vi.fn(),
+    list: vi.fn(),
+    decide: vi.fn(),
+    nextId: 0,
+  };
+});
 
-vi.mock('@onecli-sh/sdk', () => ({
-  OneCLI: class {
-    ensureAgent = sdk.ensureAgent;
-    getContainerConfig = sdk.getContainerConfig;
-  },
-  ApprovalClient: class {
-    resolve?: () => void;
-    start(callback: (request: Record<string, unknown>) => Promise<'approve' | 'deny'>) {
-      sdk.manualApproval = callback;
-      const running = sdk.startApproval(callback);
-      if (running) return running;
-      return new Promise<void>((resolve) => {
-        this.resolve = resolve;
-      });
+vi.mock('@onecli-sh/sdk', () => {
+  class OneCLIApiError extends Error {
+    readonly statusCode: number;
+    readonly code: string;
+    readonly details: Array<{ issue?: string; field?: string }>;
+    constructor(statusCode: number, code: string, details: Array<{ issue?: string; field?: string }> = []) {
+      super(`OneCLI ${statusCode} ${code}`);
+      this.statusCode = statusCode;
+      this.code = code;
+      this.details = details;
     }
-    stop() {
-      sdk.stopApproval();
-      this.resolve?.();
+  }
+  class OneCLI {
+    constructor(opts: { key?: string; url?: string }) {
+      api.clients.push(opts);
     }
-  },
-}));
-// Per run, so parallel runs never share one data directory.
-const { ADAPTER_DATA } = vi.hoisted(() => ({
-  ADAPTER_DATA: `/tmp/nanoclaw-onecli-adapter-${process.pid}-${Date.now()}`,
-}));
+    services = {
+      iterate: async function* (vault: string) {
+        for (const service of api.services) if (service.vaultId === vault) yield service;
+      },
+    };
+    agentSessions = {
+      create: (input: unknown) => api.create(input),
+      get: (id: string) => api.get(id),
+      addService: (id: string, service: string) => api.addService(id, service),
+    };
+    approvals = {
+      list: (query: unknown) => api.list(query),
+      decide: (id: string, body: unknown) => api.decide(id, body),
+    };
+    static agentSession({ token }: { token: string }) {
+      return { sandbox: () => api.sandbox(token), status: () => api.status(token) };
+    }
+  }
+  return { OneCLI, OneCLIApiError };
+});
+
+const { DATA } = vi.hoisted(() => {
+  // A host's own ONECLI_* must not leak into the adapter under test.
+  for (const name of [
+    'ONECLI_URL',
+    'ONECLI_API_KEY',
+    'ONECLI_VAULT_ID',
+    'ONECLI_GATEWAY_CONTAINER',
+    'ANTHROPIC_BASE_URL',
+  ]) {
+    delete process.env[name];
+  }
+  return { DATA: `/tmp/nanoclaw-onecli3-adapter-${process.pid}-${Date.now()}` };
+});
 vi.mock('../config.js', async (original) => ({
   ...(await original<typeof import('../config.js')>()),
-  DATA_DIR: ADAPTER_DATA,
+  DATA_DIR: DATA,
 }));
-
 vi.mock('../log.js', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() },
 }));
 vi.mock('../env.js', () => ({
   readEnvFile: () => ({
-    ONECLI_URL: 'http://localhost:1',
-    ONECLI_API_KEY: 'unused',
+    ONECLI_URL: 'http://onecli.test/',
+    ONECLI_API_KEY: 'oc_key_owner',
+    ONECLI_VAULT_ID: 'vault1',
     ANTHROPIC_BASE_URL: 'https://anthropic.example.com',
   }),
 }));
 
-import { contributionFromConfig, grantProviderCredentials, withProviderEnv } from './onecli.js';
-import { recordProviderCredentials } from './onecli-provider-credentials.js';
-import { log } from '../log.js';
-import { getGatewayProviderRegistration } from './gateway-provider-registry.js';
+const PEM = '-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n';
+const sessionEnv = (token: string): Record<string, string> => ({
+  HTTPS_PROXY: `http://x:${token}@127.0.0.1:10255`,
+  HTTP_PROXY: `http://x:${token}@127.0.0.1:10255`,
+  ONECLI_API_HOST: 'http://localhost:10256',
+  ONECLI_AGENT_TOKEN: token,
+  ONECLI_PROFILE: '/home/someone/.zshrc',
+  NODE_EXTRA_CA_CERTS: '/tmp/onecli/gateway-ca.pem',
+  SSL_CERT_FILE: '/tmp/onecli/ca-bundle.pem',
+  NO_PROXY: 'localhost,127.0.0.1',
+});
 
-const provider = getGatewayProviderRegistration('onecli')!;
-const scope = { ownsAgentGroup: vi.fn(async (id: string) => id === 'g1') };
-const subscribe = (decide: Parameters<typeof provider.approvals.subscribe>[0], signal: AbortSignal) =>
-  provider.approvals.subscribe(decide, signal, undefined, scope);
-const groupInput = (group: string, provider = 'claude'): GatewaySessionInput => ({
+/** The mocked SDK's error, as the adapter's own `instanceof` sees it. */
+async function apiError(status: number, code: string, details: Array<{ issue?: string }> = []): Promise<Error> {
+  const { OneCLIApiError } = await import('@onecli-sh/sdk');
+  const Ctor = OneCLIApiError as unknown as new (s: number, c: string, d: Array<{ issue?: string }>) => Error;
+  return new Ctor(status, code, details);
+}
+
+type Adapter = typeof import('./onecli.js');
+type Registry = typeof import('./gateway-provider-registry.js');
+let adapter: Adapter;
+let provider: NonNullable<ReturnType<Registry['getGatewayProviderRegistration']>>;
+let log: (typeof import('../log.js'))['log'];
+let fetchMock: MockInstance<typeof fetch>;
+let fetchRoutes: Record<string, () => Response | Promise<Response>>;
+
+const groupInput = (group: string, opts: Partial<GatewaySessionInput> = {}): GatewaySessionInput => ({
   key: { installSlug: 'install', agentGroupId: group, sessionId: `s-${group}` },
   runtimeIdentity: `install/${group}/s-${group}`,
-  groupName: group,
-  provider,
+  groupName: `Group ${group}`,
+  provider: 'claude',
   containerName: 'fixture-agent',
   capabilities: {} as never,
-});
-const input = (sessionId: string): GatewaySessionInput => ({
-  key: { installSlug: 'install', agentGroupId: 'g1', sessionId },
-  runtimeIdentity: `install/g1/${sessionId}`,
-  groupName: 'Group One',
-  containerName: 'fixture-agent',
-  capabilities: {} as never,
+  ...opts,
 });
 
-beforeEach(() => {
+const recordFile = () => path.join(DATA, 'onecli', 'sessions.json');
+const readRecord = (): SessionRecord => JSON.parse(fs.readFileSync(recordFile(), 'utf8'));
+function writeRecord(record: SessionRecord): void {
+  fs.mkdirSync(path.dirname(recordFile()), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(recordFile(), JSON.stringify(record), { mode: 0o600 });
+}
+function writeProviders(providers: Record<string, string[]>, matched: string[] = Object.keys(providers)): void {
+  const file = path.join(DATA, 'onecli', 'provider-credentials.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, JSON.stringify({ providers, matched }), { mode: 0o600 });
+}
+function addService(
+  id: string,
+  name: string,
+  app: string | null = null,
+  host = `${id}.example.com`,
+  vaultId = 'vault1',
+) {
+  api.services.push({ id, name, app, hosts: [host], vaultId });
+}
+/** A session OneCLI already holds, as an earlier spawn left it. */
+function liveSession(group: string, id: string, services: string[] = [], vaultId = 'vault1') {
+  const token = `oc_agent_${id}`;
+  api.sessions.set(id, { id, token, name: `Group ${group}`, vaultId, services });
+  return { id, token, vaultId };
+}
+
+beforeEach(async () => {
+  vi.resetModules();
   vi.clearAllMocks();
-  sdk.manualApproval = undefined;
+  fs.rmSync(DATA, { recursive: true, force: true });
+  api.services.length = 0;
+  api.sessions.clear();
+  api.tokenErrors.clear();
+  api.clients.length = 0;
+  api.nextId = 0;
+
+  const tokenCheck = async (token: string) => {
+    const err = api.tokenErrors.get(token);
+    if (err) throw await apiError(err.status, err.code);
+    if (![...api.sessions.values()].some((s) => s.token === token)) throw await apiError(401, 'unauthenticated');
+  };
+  api.sandbox.mockImplementation(async (token: string) => {
+    await tokenCheck(token);
+    return { env: sessionEnv(token) };
+  });
+  api.status.mockImplementation(tokenCheck);
+  api.create.mockImplementation(async (input: { name: string; vaultId: string; services: string[] }) => {
+    const id = `sess${++api.nextId}`;
+    const token = `oc_agent_tok${api.nextId}`;
+    api.sessions.set(id, { id, token, name: input.name, vaultId: input.vaultId, services: [...input.services] });
+    return { id, token, env: sessionEnv(token) };
+  });
+  api.get.mockImplementation(async (id: string) => {
+    const session = api.sessions.get(id);
+    if (!session) throw await apiError(404, 'not_found');
+    return { id, services: session.services.map((service) => ({ id: service })) };
+  });
+  api.addService.mockImplementation(async (id: string, service: string) => {
+    api.sessions.get(id)!.services.push(service);
+  });
+  api.list.mockResolvedValue({ data: [], truncated: false });
+  api.decide.mockResolvedValue({});
+
+  fetchRoutes = {
+    '/v1/gateway/ca': () => new Response(PEM),
+    '/v1/health': () => Response.json({ status: 'ok' }),
+    '/v1/credential-stubs/codex': () =>
+      Response.json({ content: JSON.stringify({ OPENAI_API_KEY: 'onecli-managed' }) }),
+    '/v1/secrets': () => Response.json([]),
+  };
+  fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+    const route = fetchRoutes[new URL(String(url)).pathname];
+    if (!route) throw new Error(`unexpected fetch ${String(url)}`);
+    return route();
+  });
+
+  adapter = await import('./onecli.js');
+  const registry: Registry = await import('./gateway-provider-registry.js');
+  provider = registry.getGatewayProviderRegistration('onecli')!;
+  log = (await import('../log.js')).log;
 });
 
 afterEach(() => {
   vi.useRealTimers();
-  fs.rmSync(ADAPTER_DATA, { recursive: true, force: true });
+  fetchMock.mockRestore();
+  fs.rmSync(DATA, { recursive: true, force: true });
 });
 
-describe('OneCLI gateway package', () => {
-  it.each(['copy-a', 'copy-b'])('leaves foreign requests untouched by the real SDK poller: %s', async (owned) => {
-    const { ApprovalClient } = await vi.importActual<typeof import('@onecli-sh/sdk')>('@onecli-sh/sdk');
-    const controller = new AbortController();
-    let client: InstanceType<typeof ApprovalClient>;
-    let callbacksSettled = 0;
-    sdk.startApproval.mockImplementationOnce((callback) => {
-      client = new ApprovalClient('http://fixture.test', '', 'http://fixture.test', null);
-      return client.start(async (request) => {
-        try {
-          return await callback(request);
-        } finally {
-          callbacksSettled++;
-        }
-      });
-    });
-    sdk.stopApproval.mockImplementationOnce(() => client.stop());
-    const requests = ['copy-a', 'copy-b'].flatMap((group) =>
-      [false, true].map((stale) => ({
-        id: `${group}-${stale ? 'stale' : 'fresh'}`,
-        createdAt: new Date(stale ? 0 : Date.now() + 1000).toISOString(),
-        expiresAt: new Date(Date.now() + 30000).toISOString(),
-        method: 'POST',
-        host: 'api.example.test',
-        path: '/resource',
-        agent: { name: group, externalId: group },
-      })),
-    );
-    let polled = false;
-    const decisions: Array<{ id: string; decision: string }> = [];
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
-      const endpoint = new URL(String(url));
-      if (endpoint.pathname.endsWith('/decision')) {
-        decisions.push({ id: endpoint.pathname.split('/')[3], ...JSON.parse(String(options?.body)) });
-        return new Response('{}');
-      }
-      if (!polled) {
-        polled = true;
-        return Response.json({ requests, timeoutSeconds: 30 });
-      }
-      return new Promise<Response>((_resolve, reject) => {
-        options!.signal!.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
-      });
-    });
-    const decide = vi.fn(async () => 'approve' as const);
-    const running = provider.approvals.subscribe(decide, controller.signal, undefined, {
-      ownsAgentGroup: async (id: string) => id === owned,
-    });
-    try {
-      await vi.waitFor(() => expect(decisions.length).toBeGreaterThanOrEqual(2));
-      await vi.waitFor(() => expect(callbacksSettled).toBe(requests.length));
-      expect(decisions.sort((a, b) => a.id.localeCompare(b.id))).toEqual([
-        { id: `${owned}-fresh`, decision: 'approve' },
-        { id: `${owned}-stale`, decision: 'deny' },
-      ]);
-      expect(decide).toHaveBeenCalledTimes(1);
-    } finally {
-      controller.abort();
-      await running;
-      fetchMock.mockRestore();
-    }
-  });
-
-  it('submits no decision if installation ownership cannot be read', async () => {
-    const controller = new AbortController();
-    const decide = vi.fn(async () => 'approve' as const);
-    const running = provider.approvals.subscribe(decide, controller.signal, undefined, {
-      ownsAgentGroup: async () => {
-        throw new Error('ownership unavailable');
-      },
-    });
-    try {
-      await vi.waitFor(() => expect(sdk.manualApproval).toBeTypeOf('function'));
-      await expect(
-        sdk.manualApproval!({
-          id: 'foreign',
-          createdAt: new Date(0).toISOString(),
-          agent: { name: 'other', externalId: 'other' },
-        }),
-      ).rejects.toThrow('ownership unavailable');
-      expect(decide).not.toHaveBeenCalled();
-    } finally {
-      controller.abort();
-      await running;
-    }
-  });
-
-  it('keeps same-basename stubs separate across destinations and agents on the real filesystem', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'onecli-stubs-'));
-    try {
-      const config = {
-        env: {},
-        caCertificate: 'CA',
-        caCertificateContainerPath: '/tmp/ca.pem',
-        credentialStubs: [
-          { containerPath: '/first/config.json', content: 'first-stub' },
-          { containerPath: '/second/config.json', content: 'second-stub' },
-        ],
-      };
-      const first = contributionFromConfig(config, 'g1', root);
-      const second = contributionFromConfig(
-        { ...config, credentialStubs: [{ containerPath: '/first/config.json', content: 'other-agent' }] },
-        'g2',
-        root,
-      );
-      const a = first.mounts!.find((m) => m.containerPath === '/first/config.json')!;
-      const b = first.mounts!.find((m) => m.containerPath === '/second/config.json')!;
-      expect(a.hostPath).not.toBe(b.hostPath);
-      expect(fs.readFileSync(a.hostPath, 'utf8')).toBe('first-stub');
-      expect(fs.readFileSync(b.hostPath, 'utf8')).toBe('second-stub');
-      expect(second.mounts!.find((m) => m.containerPath === '/first/config.json')!.hostPath).not.toBe(a.hostPath);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('propagates approval startup failure so core can reconnect', async () => {
-    sdk.startApproval.mockImplementationOnce(() => {
-      throw new Error('gateway URL unavailable');
-    });
-    await expect(subscribe(async () => 'deny', new AbortController().signal)).rejects.toThrow(
-      'gateway URL unavailable',
-    );
-    expect(sdk.stopApproval).toHaveBeenCalled();
-  });
-
-  it('exposes the pinned SDK gateway discovery rejection through the provider subscription', async () => {
-    const { ApprovalClient } = await vi.importActual<typeof import('@onecli-sh/sdk')>('@onecli-sh/sdk');
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 503 }));
-    sdk.startApproval.mockImplementationOnce((callback) =>
-      new ApprovalClient('http://localhost:1', 'fixture', null, null).start(callback),
-    );
-    try {
-      await expect(subscribe(async () => 'deny', new AbortController().signal)).rejects.toThrow(
-        'Failed to resolve gateway URL',
-      );
-      expect(fetchMock).toHaveBeenCalledWith('http://localhost:1/v1/gateway-url', expect.anything());
-    } finally {
-      fetchMock.mockRestore();
-    }
-  });
-
-  it('owns endpoint configuration and returns a typed session contribution', async () => {
-    const controller = new AbortController();
-    const lease = await provider.sessions.ensure(input('s1'), controller.signal);
-
-    expect(sdk.ensureAgent).toHaveBeenCalledWith({ name: 'Group One', identifier: 'g1' });
-    expect(sdk.getContainerConfig).toHaveBeenCalledWith({ agent: 'g1' });
-    expect(lease.contribution).toMatchObject({
-      env: {
-        HTTPS_PROXY: 'http://host.docker.internal:15001',
-        ANTHROPIC_BASE_URL: 'https://anthropic.example.com',
-        ANTHROPIC_AUTH_TOKEN: 'gateway-managed',
-      },
-      networkAccess: {
-        endpoint: 'host.docker.internal',
-        target: { kind: 'runtime', identity: 'onecli' },
-      },
-    });
-    expect(withProviderEnv({}, '')).toEqual({});
-    controller.abort();
-  });
-
-  it('an adopted session (no provider given) reads and writes no grants', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch');
-    const controller = new AbortController();
-    try {
-      await provider.sessions.ensure(input('s1'), controller.signal);
-      expect(fetchMock).not.toHaveBeenCalled();
-    } finally {
-      controller.abort();
-      fetchMock.mockRestore();
-    }
-  });
-
-  it('a new group gets only the model credential for its provider, before its container config', async () => {
-    writeRecord(ADAPTER_DATA, { claude: ['sec-model'], codex: ['sec-codex'] });
-    const gateway = fakeGateway();
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(gateway.fetch);
-    sdk.getContainerConfig.mockImplementationOnce(async () => {
-      gateway.calls.push('container-config');
-      return {
-        env: { HTTPS_PROXY: 'http://host.docker.internal:15001' },
-        caCertificate: 'fixture-ca',
-        caCertificateContainerPath: '/tmp/onecli-ca.pem',
-      };
-    });
-    const controller = new AbortController();
-    try {
-      await provider.sessions.ensure(groupInput('g1'), controller.signal);
-      expect(gateway.calls).toEqual([
-        'GET /v1/agents',
-        'GET /v1/agents/oc-g1/grants',
-        'GET /v1/secrets',
-        'PUT /v1/agents/oc-g1/grants/secrets/sec-model',
-        'done /v1/agents/oc-g1/grants/secrets/sec-model',
-        'container-config',
-      ]);
-      expect(gateway.auth).toBe('Bearer unused');
-    } finally {
-      controller.abort();
-      fetchMock.mockRestore();
-    }
-  });
-
-  let data: string;
-  beforeEach(() => {
-    data = fs.mkdtempSync(path.join(os.tmpdir(), 'onecli-grants-'));
-  });
-  afterEach(() => fs.rmSync(data, { recursive: true, force: true }));
-  const grant = (gateway: ReturnType<typeof fakeGateway>, provider = 'claude') =>
-    grantProviderCredentials('g1', provider, { baseUrl: 'http://gw.test', fetchImpl: gateway.fetch, dataDir: data });
-  const attached = (gateway: ReturnType<typeof fakeGateway>) =>
-    gateway.calls.filter((c) => c.startsWith('PUT ')).map((c) => c.split('/').at(-1));
-
-  it('never attaches tool secrets or app connections: a Vercel or Dial secret stays opt-in', async () => {
-    writeRecord(data, { claude: ['sec-model'] });
-    const gateway = fakeGateway();
-    await expect(grant(gateway)).resolves.toEqual(['sec-model']);
-    expect(attached(gateway)).toEqual(['sec-model']);
-    expect(gateway.calls.some((c) => c.includes('/connections'))).toBe(false);
-  });
-
-  it('a group that switched provider gets the new provider credential and keeps the old grant', async () => {
-    writeRecord(data, { claude: ['sec-model'], codex: ['sec-codex'] });
-    const gateway = fakeGateway({ held: ['sec-model'] });
-    await expect(grant(gateway, 'codex')).resolves.toEqual(['sec-codex']);
-    expect(gateway.calls).not.toContain('DELETE /v1/agents/oc-g1/grants/secrets/sec-model');
-  });
-
-  it('attaches nothing when the agent already holds its model credential', async () => {
-    writeRecord(data, { claude: ['sec-model'] });
-    const gateway = fakeGateway({ held: ['sec-model', 'sec-vercel'] });
-    await expect(grant(gateway)).resolves.toEqual([]);
-    expect(attached(gateway)).toEqual([]);
-  });
-
-  it('a login saved after the group existed is attached on the next spawn', async () => {
-    const vault = [{ id: 'sec-model', name: 'Anthropic' }];
-    const gateway = fakeGateway({ held: ['sec-model'], vault });
-    await expect(grant(gateway, 'codex')).resolves.toEqual([]);
-    // `/add-codex` saves and records its credential while the group exists.
-    vault.push({ id: 'sec-codex', name: 'Codex' });
-    writeRecord(data, { claude: ['sec-model'], codex: ['sec-codex'] });
-    await expect(grant(gateway, 'codex')).resolves.toEqual(['sec-codex']);
-  });
-
-  it('two installs on one gateway: only this install’s recorded credential, never the other’s same-named one', async () => {
-    writeRecord(data, { claude: ['sec-model'] });
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-model', name: 'Anthropic' },
-        { id: 'sec-other-install', name: 'Anthropic' },
-      ],
-    });
-    await expect(grant(gateway)).resolves.toEqual(['sec-model']);
-  });
-
-  it('after the real writer records this install id, the first spawn attaches only that id, not another same-named key', async () => {
-    await recordProviderCredentials(data, 'claude', ['sec-own']);
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-own', name: 'Anthropic' },
-        { id: 'sec-other-install', name: 'Anthropic' },
-      ],
-    });
-    await expect(grant(gateway)).resolves.toEqual(['sec-own']);
-    expect(readRecord(data)).toEqual({ providers: { claude: ['sec-own'] }, matched: ['claude'] });
-  });
-
-  it('an unrecorded install with duplicate saved names refuses to guess, attaches nothing, and names the ids', async () => {
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-a', name: 'Anthropic' },
-        { id: 'sec-b', name: 'Anthropic' },
-      ],
-    });
-    await expect(grant(gateway)).rejects.toThrow(/sec-a.*sec-b|sec-b.*sec-a/);
-    expect(gateway.calls.some((c) => c.startsWith('PUT'))).toBe(false);
-    expect(fs.existsSync(path.join(data, 'onecli', 'provider-credentials.json'))).toBe(false);
-  });
-
-  it('an install with no record matches the secrets NanoClaw saved once per provider, then records them', async () => {
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-model', name: 'Anthropic' },
-        { id: 'sec-codex', name: 'Codex' },
-        { id: 'sec-oc', name: 'OpenCode openrouter' },
-        { id: 'sec-vercel', name: 'Vercel API Token' },
-      ],
-    });
-    await expect(grant(gateway)).resolves.toEqual(['sec-model']);
-    await expect(grant(gateway, 'opencode')).resolves.toEqual(['sec-oc']);
-    expect(readRecord(data)).toEqual({
-      providers: { claude: ['sec-model'], opencode: ['sec-oc'] },
-      matched: ['claude', 'opencode'],
-    });
-  });
-
-  it('matches names only: a typed key under another name may be one user’s, so it is not adopted', async () => {
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-model', name: 'Anthropic', type: 'anthropic' },
-        { id: 'sec-bob', name: 'Anthropic (Bob)', type: 'anthropic' },
-        { id: 'sec-chatgpt', name: 'OpenCode ChatGPT', type: 'openai' },
-      ],
-    });
-    await expect(grant(gateway)).resolves.toEqual(['sec-model']);
-    await expect(grant(gateway, 'codex')).resolves.toEqual([]);
-  });
-
-  it('an older Claude key under another name is not adopted: the host errors with the login that fixes it', async () => {
-    // Older setup accepted any type=anthropic secret, so an upgraded install's key may not be named Anthropic.
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-renamed', name: 'Claude key', type: 'anthropic' },
-        { id: 'sec-vercel', name: 'Vercel API Token', type: 'generic' },
-      ],
-    });
-    await expect(grant(gateway)).resolves.toEqual([]);
-    expect(attached(gateway)).toEqual([]);
-    expect(log.error).toHaveBeenCalledWith(
-      expect.stringContaining('pnpm exec tsx setup/index.ts --step gateway-auth claude'),
-      expect.objectContaining({ provider: 'claude', unrecorded: ['Claude key'] }),
-    );
-    expect(log.warn).not.toHaveBeenCalledWith(expect.stringContaining('No model credential'), expect.anything());
-  });
-
-  it('a converted group that still holds the unrecorded key gets a warning, not an error, and keeps working', async () => {
-    const gateway = fakeGateway({
-      held: ['sec-renamed'],
-      vault: [{ id: 'sec-renamed', name: 'Claude key', type: 'anthropic' }],
-    });
-    await expect(grant(gateway)).resolves.toEqual([]);
-    expect(log.error).not.toHaveBeenCalled();
-    expect(log.warn).toHaveBeenCalledWith(
-      expect.stringContaining('--step gateway-auth claude'),
-      expect.objectContaining({ unrecorded: ['Claude key'] }),
-    );
-  });
-
-  it('names only Codex-shaped keys for a Codex group, never another provider’s', async () => {
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-chatgpt', name: 'My ChatGPT', type: 'generic', hostPattern: 'chatgpt.com' },
-        { id: 'sec-oc', name: 'OpenCode ChatGPT', type: 'openai' },
-      ],
-    });
-    await expect(grant(gateway, 'codex')).resolves.toEqual([]);
-    expect(log.error).toHaveBeenCalledWith(
-      expect.stringContaining('--step gateway-auth codex'),
-      expect.objectContaining({ unrecorded: ['My ChatGPT'] }),
-    );
-  });
-
-  it('an unrecorded install adopts both Cursor entries once for a Cursor group, and nothing else', async () => {
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-model', name: 'Anthropic' },
-        { id: 'sec-cursor', name: 'Cursor' },
-        { id: 'sec-cursor-models', name: 'Cursor models' },
-        { id: 'sec-notes', name: 'Cursor notes' },
-      ],
-    });
-    await expect(grant(gateway, 'cursor')).resolves.toEqual(['sec-cursor', 'sec-cursor-models']);
-    expect(readRecord(data)).toEqual({
-      providers: { cursor: ['sec-cursor', 'sec-cursor-models'] },
-      matched: ['cursor'],
-    });
-  });
-
-  it('a provider with no saved names is never marked matched, so names added in a later release still adopt once', async () => {
-    const gateway = fakeGateway({ vault: [{ id: 'sec-model', name: 'Anthropic' }] });
-    await expect(grant(gateway, 'ollama')).resolves.toEqual([]);
-    expect(fs.existsSync(path.join(data, 'onecli', 'provider-credentials.json'))).toBe(false);
-  });
-
-  it('matches by name only once: after this install’s credential is deleted, another same-named one is not adopted', async () => {
-    writeRecord(data, { claude: ['sec-gone'] });
-    const gateway = fakeGateway({ vault: [{ id: 'sec-other', name: 'Anthropic' }] });
-    await expect(grant(gateway)).resolves.toEqual([]);
-    expect(readRecord(data)).toEqual({ providers: { claude: ['sec-gone'] }, matched: ['claude'] });
-  });
-
-  it('a login recorded before the first spawn wins over the legacy name match', async () => {
-    await recordProviderCredentials(data, 'opencode', ['sec-oc']);
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-oc', name: 'OpenCode openrouter' },
-        { id: 'sec-chatgpt', name: 'OpenCode ChatGPT', type: 'openai' },
-      ],
-    });
-    await expect(grant(gateway, 'opencode')).resolves.toEqual(['sec-oc']);
-    expect(readRecord(data)).toEqual({ providers: { opencode: ['sec-oc'] }, matched: ['opencode'] });
-  });
-
-  it('a held record lock never fails or stalls the spawn: the matched credential is attached and the lock named', async () => {
-    fs.mkdirSync(path.join(data, 'onecli'), { recursive: true });
-    fs.writeFileSync(path.join(data, 'onecli', 'provider-credentials.json.lock'), 'other-host 1');
-    const gateway = fakeGateway({ vault: [{ id: 'sec-model', name: 'Anthropic' }] });
-    await expect(grant(gateway)).resolves.toEqual(['sec-model']);
-    expect(log.warn).toHaveBeenCalledWith(
-      expect.stringContaining('could not record'),
-      expect.objectContaining({
-        provider: 'claude',
-        lock: path.join(data, 'onecli', 'provider-credentials.json.lock'),
-      }),
-    );
-    expect(fs.existsSync(path.join(data, 'onecli', 'provider-credentials.json'))).toBe(false);
-  });
-
-  it('with the lock held, a match another writer already committed is used as recorded, not widened', async () => {
-    fs.mkdirSync(path.join(data, 'onecli'), { recursive: true });
-    fs.writeFileSync(path.join(data, 'onecli', 'provider-credentials.json.lock'), 'other-host 1');
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-recorded', name: 'Claude for work' },
-        { id: 'sec-legacy', name: 'Anthropic' },
-      ],
-    });
-    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      const res = await gateway.fetch(url, init);
-      // The lock holder commits its own recorded id and then dies holding the lock.
-      if (new URL(String(url)).pathname === '/v1/secrets') writeRecord(data, { claude: ['sec-recorded'] });
-      return res;
-    }) as typeof fetch;
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test', fetchImpl, dataDir: data }),
-    ).resolves.toEqual(['sec-recorded']);
-  });
-
-  it('a login that records its id while this spawn reads the vault wins over the legacy match', async () => {
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-recorded', name: 'Claude for work' },
-        { id: 'sec-legacy', name: 'Anthropic' },
-      ],
-    });
-    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      const res = await gateway.fetch(url, init);
-      // A setup script records its id (the real writer leaves `matched` unset) mid-spawn.
-      if (new URL(String(url)).pathname === '/v1/secrets')
-        await recordProviderCredentials(data, 'claude', ['sec-recorded']);
-      return res;
-    }) as typeof fetch;
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test', fetchImpl, dataDir: data }),
-    ).resolves.toEqual(['sec-recorded']);
-    expect(readRecord(data)).toEqual({ providers: { claude: ['sec-recorded'] }, matched: ['claude'] });
-  });
-
-  it('a recorded id that left the vault is not replaced by a name match, even before the match ran', async () => {
-    writeRecord(data, { claude: ['sec-gone'] }, []);
-    const gateway = fakeGateway({ vault: [{ id: 'sec-other', name: 'Anthropic' }] });
-    await expect(grant(gateway)).resolves.toEqual([]);
-    expect(readRecord(data)).toEqual({ providers: { claude: ['sec-gone'] }, matched: ['claude'] });
-  });
-
+describe('container environment', () => {
   it.each([
-    ['under the lock', false],
-    ['with the lock held', true],
-  ])('a login recorded after the vault was read keeps its id although that read misses it (%s)', async (_n, held) => {
-    if (held) {
-      fs.mkdirSync(path.join(data, 'onecli'), { recursive: true });
-      fs.writeFileSync(path.join(data, 'onecli', 'provider-credentials.json.lock'), 'other-host 1');
+    ['localhost', true],
+    ['127.0.0.1', true],
+    ['127.8.0.1', true],
+    ['[::1]', true],
+    ['172.17.0.1', true],
+    ['172.31.255.1', true],
+    ['host.docker.internal', true],
+    ['172.32.0.1', false],
+    ['10.0.0.5', false],
+    ['onecli.example.com', false],
+  ])('%s is an address of this host: %s', (host, local) => {
+    expect(adapter.isHostLocalAddress(host)).toBe(local);
+  });
+
+  it('points host-local proxy and API addresses at the container alias and keeps the token in the proxy address', () => {
+    const env = adapter.containerEnv(sessionEnv('oc_agent_abc'));
+    expect(env.HTTPS_PROXY).toBe('http://x:oc_agent_abc@host.docker.internal:10255');
+    expect(env.HTTP_PROXY).toBe('http://x:oc_agent_abc@host.docker.internal:10255');
+    expect(env.ONECLI_API_HOST).toBe('http://host.docker.internal:10256');
+    expect(env.ONECLI_AGENT_TOKEN).toBe('oc_agent_abc');
+    // Not an address variable: left exactly as the session gave it.
+    expect(env.NO_PROXY).toBe('localhost,127.0.0.1');
+    expect(env.NODE_EXTRA_CA_CERTS).toBe('/tmp/onecli/gateway-ca.pem');
+  });
+
+  it('drops the host shell profile and leaves a remote gateway address alone', () => {
+    const env = adapter.containerEnv({
+      ...sessionEnv('oc_agent_abc'),
+      HTTPS_PROXY: 'http://x:oc_agent_abc@gateway.example.com:10255',
+      https_proxy: 'http://x:oc_agent_abc@172.17.0.1:10255',
+    });
+    expect(env).not.toHaveProperty('ONECLI_PROFILE');
+    expect(env.HTTPS_PROXY).toBe('http://x:oc_agent_abc@gateway.example.com:10255');
+    expect(env.https_proxy).toBe('http://x:oc_agent_abc@host.docker.internal:10255');
+  });
+});
+
+describe('remote proxy address', () => {
+  it('warns when a remote OneCLI hands agents an address on this host, and only then', () => {
+    const env = (proxy: string) => ({ HTTPS_PROXY: `http://x:oc_agent_abc@${proxy}:10255` });
+    const warning = adapter.remoteProxyWarning('http://onecli.example.com:10256', env('127.0.0.1'));
+    expect(warning).toContain('ONECLI_AGENT_PROXY_ADDRESS=onecli.example.com:10255');
+    expect(warning).not.toContain('oc_agent_abc');
+    expect(adapter.remoteProxyWarning('http://onecli.example.com:10256', env('172.17.0.1'))).toBeDefined();
+    expect(adapter.remoteProxyWarning('http://onecli.example.com:10256', env('onecli.example.com'))).toBeUndefined();
+    expect(adapter.remoteProxyWarning('http://172.17.0.1:10256', env('172.17.0.1'))).toBeUndefined();
+    expect(adapter.remoteProxyWarning('', env('127.0.0.1'))).toBeUndefined();
+    expect(adapter.remoteProxyWarning('http://onecli.example.com:10256', {})).toBeUndefined();
+  });
+});
+
+describe('session contribution', () => {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const stubContent = JSON.stringify({
+    auth_mode: 'chatgpt',
+    OPENAI_API_KEY: null,
+    tokens: {
+      id_token: `${encode({ alg: 'HS256' })}.${encode({
+        'https://api.openai.com/auth': {
+          chatgpt_plan_type: 'free',
+          chatgpt_user_id: 'onecli-managed',
+          chatgpt_account_id: 'onecli-managed',
+        },
+      })}.c2ln`,
+      access_token: 'onecli-managed',
+      refresh_token: 'onecli-managed',
+      account_id: 'onecli-managed',
+    },
+  });
+  const authClaims = (staged: { tokens: { id_token: string } }) =>
+    JSON.parse(Buffer.from(staged.tokens.id_token.split('.')[1], 'base64url').toString())[
+      'https://api.openai.com/auth'
+    ];
+
+  it('mounts the certificate alone at NODE_EXTRA_CA_CERTS and a bundle holding it at SSL_CERT_FILE, read-only, for the group', () => {
+    const contribution = adapter.contributionFromSession(sessionEnv('oc_agent_abc'), PEM, 'g1', DATA);
+    const ca = contribution.mounts!.find((m) => m.containerPath === '/tmp/onecli/gateway-ca.pem')!;
+    const bundle = contribution.mounts!.find((m) => m.containerPath === '/tmp/onecli/ca-bundle.pem')!;
+    expect(fs.readFileSync(ca.hostPath, 'utf8')).toBe(PEM);
+    expect(fs.readFileSync(bundle.hostPath, 'utf8')).toContain(PEM.trim());
+    for (const mount of [ca, bundle]) {
+      expect(mount).toMatchObject({ class: 'allowlisted-extra', mode: 'ro', groupScope: 'g1' });
+      expect(mount.hostPath.startsWith(path.join(DATA, 'onecli'))).toBe(true);
     }
-    const gateway = fakeGateway({ vault: [{ id: 'sec-other', name: 'Anthropic' }] });
-    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      const res = await gateway.fetch(url, init);
-      // This install's login saves and records sec-own after the vault list was taken.
-      if (new URL(String(url)).pathname === '/v1/secrets') writeRecord(data, { claude: ['sec-own'] }, []);
-      return res;
-    }) as typeof fetch;
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test', fetchImpl, dataDir: data }),
-    ).resolves.toEqual([]);
-    expect(gateway.calls.some((c) => c.includes('sec-other'))).toBe(false);
-    if (!held) expect(readRecord(data)).toEqual({ providers: { claude: ['sec-own'] }, matched: ['claude'] });
+    expect(contribution.mounts).toHaveLength(2);
+    expect(contribution.env!.HTTPS_PROXY).toContain('host.docker.internal');
   });
 
-  it('duplicate names do not fail the spawn when a login records one of them meanwhile', async () => {
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-a', name: 'Anthropic' },
-        { id: 'sec-b', name: 'Anthropic' },
-      ],
+  it('refuses a session environment that names no certificate files', () => {
+    const env = sessionEnv('oc_agent_abc');
+    delete env.SSL_CERT_FILE;
+    expect(() => adapter.contributionFromSession(env, PEM, 'g1', DATA)).toThrow('names no certificate files');
+  });
+
+  it('mounts the Codex stand-in with the stored workspace id and without the made-up plan', () => {
+    const contribution = adapter.contributionFromSession(sessionEnv('oc_agent_abc'), PEM, 'g1', DATA, {
+      content: stubContent,
+      accountId: 'ws-real-1',
     });
-    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      const res = await gateway.fetch(url, init);
-      if (new URL(String(url)).pathname === '/v1/secrets') await recordProviderCredentials(data, 'claude', ['sec-a']);
-      return res;
-    }) as typeof fetch;
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test', fetchImpl, dataDir: data }),
-    ).resolves.toEqual(['sec-a']);
+    const stub = contribution.mounts!.find((m) => m.containerPath === '/home/node/.codex/auth.json')!;
+    const staged = JSON.parse(fs.readFileSync(stub.hostPath, 'utf8'));
+    expect(staged.tokens.account_id).toBe('ws-real-1');
+    expect(staged.tokens.access_token).toBe('onecli-managed');
+    expect(authClaims(staged)).toEqual({ chatgpt_user_id: 'onecli-managed', chatgpt_account_id: 'ws-real-1' });
   });
 
-  it('a match another host finished meanwhile is not repeated (checked again under the lock)', async () => {
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-recorded', name: 'Claude for work' },
-        { id: 'sec-legacy', name: 'Anthropic' },
-      ],
-    });
-    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      const res = await gateway.fetch(url, init);
-      // Another host process records its id and finishes the match while this one reads the vault.
-      if (new URL(String(url)).pathname === '/v1/secrets') writeRecord(data, { claude: ['sec-recorded'] });
-      return res;
-    }) as typeof fetch;
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test', fetchImpl, dataDir: data }),
-    ).resolves.toEqual(['sec-recorded']);
-    expect(readRecord(data)).toEqual({ providers: { claude: ['sec-recorded'] }, matched: ['claude'] });
-  });
-
-  it('after the one-time match, only recorded ids count (a renamed or new same-named secret adds nothing)', async () => {
-    writeRecord(data, { codex: ['sec-codex'] });
-    const gateway = fakeGateway({
-      vault: [
-        { id: 'sec-codex', name: 'renamed by the operator' },
-        { id: 'sec-openai', name: 'OpenAI' },
-      ],
-    });
-    await expect(grant(gateway, 'codex')).resolves.toEqual(['sec-codex']);
-  });
-
-  it('with no model credential for the provider, warns and lets the spawn go on (keyless endpoints)', async () => {
-    const gateway = fakeGateway({ vault: [{ id: 'sec-vercel', name: 'Vercel API Token' }] });
-    await expect(grant(gateway, 'opencode')).resolves.toEqual([]);
-    expect(attached(gateway)).toEqual([]);
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('No model credential'), {
-      agentGroupId: 'g1',
-      provider: 'opencode',
+  it('adds the Anthropic endpoint only when one is configured', () => {
+    const contribution = { env: { A: '1' }, mounts: [] };
+    expect(adapter.withProviderEnv(contribution, '')).toBe(contribution);
+    expect(adapter.withProviderEnv(contribution, 'https://proxy.example.com').env).toEqual({
+      A: '1',
+      ANTHROPIC_BASE_URL: 'https://proxy.example.com',
+      ANTHROPIC_AUTH_TOKEN: 'gateway-managed',
     });
   });
 
-  it('refuses to guess when the record file is unreadable', async () => {
-    fs.mkdirSync(path.join(data, 'onecli'), { recursive: true });
-    fs.writeFileSync(path.join(data, 'onecli', 'provider-credentials.json'), '{"claude": "sec-model"}');
-    await expect(grant(fakeGateway())).rejects.toThrow(/must hold provider names/);
-  });
-
-  it('attaches nothing and records nothing on a gateway without the grants API, where agents are in all mode', async () => {
-    const gateway = fakeGateway({ grantsStatus: 404, grantsBody: UNKNOWN_ROUTE_404 });
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test/', fetchImpl: gateway.fetch, dataDir: data }),
-    ).resolves.toBeNull();
-    expect(gateway.calls).toEqual(['GET /v1/agents', 'GET /v1/agents/oc-g1/grants']);
-    expect(fs.existsSync(path.join(data, 'onecli'))).toBe(false);
-  });
-
-  it('treats any other grants 404 (agent not found) as a failure, not as a gateway without grants', async () => {
-    const gateway = fakeGateway({ grantsStatus: 404, grantsBody: AGENT_NOT_FOUND_404 });
-    await expect(grant(gateway)).rejects.toThrow(/returned 404/);
-    expect(gateway.calls).not.toContain('GET /v1/secrets');
-  });
-
-  it('an interrupted first setup is repaired by the next spawn; nothing is deleted', async () => {
-    writeRecord(ADAPTER_DATA, { claude: ['sec-model'] });
-    const world = statefulGateway({ vault: ['sec-model', 'sec-vercel'], failPuts: 1 });
-    sdk.ensureAgent.mockImplementation(world.ensureAgent);
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(world.fetch);
-    const first = new AbortController();
-    const second = new AbortController();
-    try {
-      await expect(provider.sessions.ensure(groupInput('g1'), first.signal)).rejects.toThrow(
-        /could not grant the claude model credential to agent group g1.*the next spawn retries/,
-      );
-      expect(world.held('g1')).toEqual([]);
-      expect(sdk.getContainerConfig).not.toHaveBeenCalled();
-      await provider.sessions.ensure(groupInput('g1'), second.signal);
-      expect(world.held('g1')).toEqual(['sec-model']);
-      expect(world.deletes).toBe(0);
-    } finally {
-      first.abort();
-      second.abort();
-      fetchMock.mockRestore();
-      sdk.ensureAgent.mockImplementation(async (_input: { name: string; identifier: string }) => ({ created: false }));
-    }
-  });
-
-  it('concurrent spawns for one group share one ensureAgent and one grants check, and all wait for it', async () => {
-    writeRecord(ADAPTER_DATA, { claude: ['sec-model'] });
-    const gateway = fakeGateway({ putDelayMs: 20 });
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(gateway.fetch);
-    const first = new AbortController();
-    const second = new AbortController();
-    try {
-      await Promise.all([
-        provider.sessions.ensure(groupInput('g1'), first.signal).then(() => gateway.calls.push('ready 1')),
-        provider.sessions.ensure(groupInput('g1'), second.signal).then(() => gateway.calls.push('ready 2')),
-      ]);
-      const granted = gateway.calls.indexOf('done /v1/agents/oc-g1/grants/secrets/sec-model');
-      expect(granted).toBeGreaterThan(-1);
-      expect(gateway.calls.indexOf('ready 1')).toBeGreaterThan(granted);
-      expect(gateway.calls.indexOf('ready 2')).toBeGreaterThan(granted);
-      expect(sdk.ensureAgent).toHaveBeenCalledTimes(1);
-      expect(gateway.calls.filter((c) => c === 'GET /v1/agents/oc-g1/grants')).toHaveLength(1);
-    } finally {
-      first.abort();
-      second.abort();
-      fetchMock.mockRestore();
-    }
-  });
-
-  it('a failed grant fails every concurrent spawn for the group', async () => {
-    writeRecord(ADAPTER_DATA, { claude: ['sec-model'] });
-    const gateway = fakeGateway({ putStatus: 500, putDelayMs: 20 });
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(gateway.fetch);
-    const first = new AbortController();
-    const second = new AbortController();
-    try {
-      const results = await Promise.allSettled([
-        provider.sessions.ensure(groupInput('g1'), first.signal),
-        provider.sessions.ensure(groupInput('g1'), second.signal),
-      ]);
-      expect(results.map((r) => r.status)).toEqual(['rejected', 'rejected']);
-      expect(gateway.calls.some((c) => c.startsWith('DELETE'))).toBe(false);
-      expect(sdk.getContainerConfig).not.toHaveBeenCalled();
-    } finally {
-      first.abort();
-      second.abort();
-      fetchMock.mockRestore();
-    }
-  });
-
-  describe('ChatGPT login stand-in', () => {
-    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const stubContent = JSON.stringify({
-      auth_mode: 'chatgpt',
-      OPENAI_API_KEY: null,
-      tokens: {
-        id_token: `${encode({ alg: 'HS256' })}.${encode({
-          'https://api.openai.com/auth': {
-            chatgpt_plan_type: 'free',
-            chatgpt_user_id: 'onecli-managed',
-            chatgpt_account_id: 'onecli-managed',
-          },
-        })}.c2ln`,
-        access_token: 'onecli-managed',
-        refresh_token: 'onecli-managed',
-        account_id: 'onecli-managed',
-      },
+  describe('Codex groups', () => {
+    beforeEach(() => {
+      addService('openai1', 'Codex', 'openai', 'chatgpt.com');
+      writeProviders({ codex: ['openai1'] });
+      fetchRoutes['/v1/credential-stubs/codex'] = () => Response.json({ content: stubContent });
     });
-    const withStub = () =>
-      sdk.getContainerConfig.mockResolvedValueOnce({
-        env: { HTTPS_PROXY: 'http://host.docker.internal:15001' },
-        caCertificate: 'fixture-ca',
-        caCertificateContainerPath: '/tmp/onecli-ca.pem',
-        credentialStubs: [{ containerPath: '/home/node/.codex/auth.json', content: stubContent }],
-      } as never);
-    const stagedStub = (lease: Awaited<ReturnType<typeof provider.sessions.ensure>>) =>
-      JSON.parse(
-        fs.readFileSync(
-          lease.contribution.mounts!.find((m) => m.containerPath === '/home/node/.codex/auth.json')!.hostPath,
-          'utf8',
-        ),
-      );
-    const authClaims = (staged: { tokens: { id_token: string } }) =>
-      JSON.parse(Buffer.from(staged.tokens.id_token.split('.')[1], 'base64url').toString())[
-        'https://api.openai.com/auth'
-      ];
 
-    it('stages the stored login workspace id from OneCLI secret metadata', async () => {
-      withStub();
-      const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    it('reads the stand-in and the stored login id from the vault the session uses', async () => {
+      fetchRoutes['/v1/secrets'] = () =>
         Response.json([
           { type: 'anthropic', metadata: { authMode: 'oauth' } },
           { type: 'openai', metadata: { authMode: 'oauth', accountId: 'ws-real-1' } },
-        ]),
-      );
+        ]);
       const controller = new AbortController();
-      try {
-        const lease = await provider.sessions.ensure(input('s1'), controller.signal);
-        expect(fetchMock).toHaveBeenCalledWith('http://localhost:1/v1/secrets', {
-          headers: { Authorization: 'Bearer unused' },
+      const lease = await provider.sessions.ensure(groupInput('g1', { provider: 'codex' }), controller.signal);
+      controller.abort();
+      for (const route of ['/v1/credential-stubs/codex', '/v1/secrets']) {
+        expect(fetchMock).toHaveBeenCalledWith(`http://onecli.test${route}`, {
+          headers: { Authorization: 'Bearer oc_key_owner', 'X-Workspace-Id': 'vault1' },
           signal: expect.any(AbortSignal),
         });
-        const staged = stagedStub(lease);
-        expect(staged.tokens.account_id).toBe('ws-real-1');
-        expect(staged.tokens.access_token).toBe('onecli-managed');
-        // A made-up free plan hides plan-gated tools such as image generation.
-        expect(authClaims(staged)).toEqual({ chatgpt_user_id: 'onecli-managed', chatgpt_account_id: 'ws-real-1' });
-      } finally {
-        controller.abort();
-        fetchMock.mockRestore();
       }
+      const stub = lease.contribution.mounts!.find((m) => m.containerPath === '/home/node/.codex/auth.json')!;
+      expect(JSON.parse(fs.readFileSync(stub.hostPath, 'utf8')).tokens.account_id).toBe('ws-real-1');
     });
 
-    it('stops the spawn when OneCLI cannot serve the metadata, as for container config', async () => {
-      withStub();
-      const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 503 }));
-      try {
-        await expect(provider.sessions.ensure(input('s1'), new AbortController().signal)).rejects.toThrow(
-          'OneCLI secret metadata unavailable',
-        );
-      } finally {
-        fetchMock.mockRestore();
-      }
+    it('stops the spawn when OneCLI cannot serve the stand-in or the metadata', async () => {
+      fetchRoutes['/v1/secrets'] = () => new Response('', { status: 503 });
+      await expect(
+        provider.sessions.ensure(groupInput('g1', { provider: 'codex' }), new AbortController().signal),
+      ).rejects.toThrow('OneCLI secret metadata unavailable: status 503');
+      fetchRoutes['/v1/credential-stubs/codex'] = () => new Response('', { status: 502 });
+      await expect(
+        provider.sessions.ensure(groupInput('g1', { provider: 'codex' }), new AbortController().signal),
+      ).rejects.toThrow('OneCLI Codex login stand-in unavailable: status 502');
     });
 
-    it('keeps the placeholder and warns when the metadata is refused or names no single login', async () => {
-      for (const response of [
-        new Response('', { status: 403 }),
-        Response.json([
-          { type: 'openai', metadata: { authMode: 'oauth', accountId: 'ws-1' } },
-          { type: 'openai', metadata: { authMode: 'oauth', accountId: 'ws-2' } },
-        ]),
-      ]) {
-        withStub();
-        vi.mocked(log.warn).mockClear();
-        const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response);
-        const controller = new AbortController();
-        try {
-          const lease = await provider.sessions.ensure(input('s1'), controller.signal);
-          expect(stagedStub(lease).tokens.account_id).toBe('onecli-managed');
-          expect(authClaims(stagedStub(lease))).not.toHaveProperty('chatgpt_plan_type');
-          expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('placeholder account id'), expect.anything());
-        } finally {
-          controller.abort();
-          fetchMock.mockRestore();
-        }
-      }
-    });
-
-    it('does not ask OneCLI for metadata when no stand-in needs it', async () => {
-      const fetchMock = vi.spyOn(globalThis, 'fetch');
+    it('keeps the placeholder and warns when the metadata is refused', async () => {
+      fetchRoutes['/v1/secrets'] = () => new Response('', { status: 403 });
       const controller = new AbortController();
-      try {
-        await provider.sessions.ensure(input('s1'), controller.signal);
-        expect(fetchMock).not.toHaveBeenCalled();
-      } finally {
-        controller.abort();
-        fetchMock.mockRestore();
-      }
+      const lease = await provider.sessions.ensure(groupInput('g1', { provider: 'codex' }), controller.signal);
+      controller.abort();
+      const stub = lease.contribution.mounts!.find((m) => m.containerPath === '/home/node/.codex/auth.json')!;
+      expect(JSON.parse(fs.readFileSync(stub.hostPath, 'utf8')).tokens.account_id).toBe('onecli-managed');
+      expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('metadata refused'), { status: 403 });
+    });
+
+    it('does not read secret metadata when the stand-in needs no account id', async () => {
+      fetchRoutes['/v1/credential-stubs/codex'] = () =>
+        Response.json({ content: '{"OPENAI_API_KEY":"onecli-managed"}' });
+      const controller = new AbortController();
+      await provider.sessions.ensure(groupInput('g1', { provider: 'codex' }), controller.signal);
+      controller.abort();
+      expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).not.toContain('/v1/secrets');
     });
   });
 
-  it('shares one health monitor across live leases and reports failure to each session', async () => {
-    vi.useFakeTimers();
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
-    const firstController = new AbortController();
-    const secondController = new AbortController();
-    const first = await provider.sessions.ensure(input('s1'), firstController.signal);
-    const second = await provider.sessions.ensure(input('s2'), secondController.signal);
-    const unavailable = vi.fn();
-    first.onUnavailable?.(unavailable);
-    second.onUnavailable?.(unavailable);
-
-    expect(vi.getTimerCount()).toBe(1);
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(unavailable).toHaveBeenCalledTimes(2);
-    expect(vi.getTimerCount()).toBe(0);
-
-    firstController.abort();
-    secondController.abort();
-    fetchMock.mockRestore();
+  it('mounts no Codex stand-in for other providers', async () => {
+    const controller = new AbortController();
+    const lease = await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    expect(lease.contribution.mounts!.map((m) => m.containerPath)).not.toContain('/home/node/.codex/auth.json');
+    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).not.toContain(
+      '/v1/credential-stubs/codex',
+    );
   });
 
-  it('translates native approvals once and stops the subscription on cancellation', async () => {
+  it('stops the spawn when the gateway certificate is unavailable or not a certificate', async () => {
+    fetchRoutes['/v1/gateway/ca'] = () => new Response('', { status: 500 });
+    await expect(provider.sessions.ensure(groupInput('g1'), new AbortController().signal)).rejects.toThrow(
+      'OneCLI gateway certificate unavailable: status 500',
+    );
+    fetchRoutes['/v1/gateway/ca'] = () => new Response('<html>');
+    await expect(provider.sessions.ensure(groupInput('g1'), new AbortController().signal)).rejects.toThrow(
+      'not a PEM certificate',
+    );
+  });
+});
+
+describe('agent sessions', () => {
+  beforeEach(() => {
+    addService('anthropic1', 'Anthropic', 'anthropic', 'api.anthropic.com');
+    addService('github1', 'GitHub', 'github', 'api.github.com');
+    addService('tavily1', 'Tavily', null, 'api.tavily.com');
+    writeProviders({ claude: ['anthropic1'] });
+  });
+
+  it('starts one long-lived session for a new group with its model key and its grants, and records the token privately', async () => {
+    writeRecord({ version: 1, groups: { g1: { grants: ['tavily1'] } } });
+    const controller = new AbortController();
+    const lease = await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+
+    expect(api.clients).toEqual([{ key: 'oc_key_owner', url: 'http://onecli.test' }]);
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.create).toHaveBeenCalledWith({
+      vaultId: 'vault1',
+      services: ['anthropic1', 'tavily1'],
+      noExpiry: true,
+      runtime: 'docker',
+      kind: 'claude',
+      name: 'Group g1',
+    });
+    expect(readRecord().groups.g1).toEqual({
+      grants: ['tavily1'],
+      session: { id: 'sess1', token: 'oc_agent_tok1', vaultId: 'vault1' },
+    });
+    expect(fs.statSync(recordFile()).mode & 0o777).toBe(0o600);
+    expect(lease.contribution.env).toMatchObject({
+      HTTPS_PROXY: 'http://x:oc_agent_tok1@host.docker.internal:10255',
+      ANTHROPIC_BASE_URL: 'https://anthropic.example.com',
+      ANTHROPIC_AUTH_TOKEN: 'gateway-managed',
+    });
+    expect(lease.contribution.env).not.toHaveProperty('ONECLI_PROFILE');
+    expect(JSON.stringify(lease.contribution)).not.toContain('oc_key_owner');
+    expect(lease.contribution.networkAccess).toEqual({
+      endpoint: 'host.docker.internal',
+      target: { kind: 'runtime', identity: 'onecli-gateway' },
+    });
+  });
+
+  it('reuses the recorded session on later spawns without starting another', async () => {
+    const session = liveSession('g1', 'sessA', ['anthropic1']);
+    writeRecord({ version: 1, groups: { g1: { grants: [], session } } });
+    const controller = new AbortController();
+    const lease = await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    expect(api.create).not.toHaveBeenCalled();
+    expect(api.sandbox).toHaveBeenCalledWith('oc_agent_sessA');
+    expect(api.addService).not.toHaveBeenCalled();
+    expect(lease.contribution.env!.HTTPS_PROXY).toContain('oc_agent_sessA');
+  });
+
+  it('starts the group on the vault its entry names', async () => {
+    addService('anthropic2', 'Anthropic', 'anthropic', 'api.anthropic.com', 'vault2');
+    writeProviders({ claude: ['anthropic2'] });
+    writeRecord({ version: 1, groups: { g1: { vaultId: 'vault2', grants: [] } } });
+    const controller = new AbortController();
+    await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ vaultId: 'vault2', services: ['anthropic2'] }));
+  });
+
+  it('gives a session the group id beside its name when a live session already has the name', async () => {
+    api.create.mockRejectedValueOnce(await apiError(409, 'conflict', [{ issue: 'name_taken' }]));
+    const controller = new AbortController();
+    await provider.sessions.ensure(groupInput('g1', { groupName: 'x'.repeat(80) }), controller.signal);
+    controller.abort();
+    expect(api.create).toHaveBeenCalledTimes(2);
+    expect(api.create.mock.calls[0][0].name).toBe('x'.repeat(64));
+    const second = api.create.mock.calls[1][0].name as string;
+    expect(second).toBe(`${'x'.repeat(64 - ' (g1)'.length)} (g1)`);
+    expect(second).toHaveLength(64);
+  });
+
+  it('does not retry another conflict', async () => {
+    api.create.mockRejectedValueOnce(await apiError(409, 'conflict', [{ issue: 'something_else' }]));
+    await expect(provider.sessions.ensure(groupInput('g1'), new AbortController().signal)).rejects.toThrow('409');
+    expect(api.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the group id as the name when the group has none', async () => {
+    const controller = new AbortController();
+    await provider.sessions.ensure(groupInput('g1', { groupName: '' }), controller.signal);
+    controller.abort();
+    expect(api.create.mock.calls[0][0].name).toBe('g1');
+  });
+
+  it.each([
+    [410, 'session_over'],
+    [401, 'unauthenticated'],
+    [404, 'not_found'],
+  ])(
+    'replaces a session whose token answers %s %s with a new one holding the model key and the grants',
+    async (status, code) => {
+      const old = liveSession('g1', 'sessOld', ['anthropic1', 'github1']);
+      api.tokenErrors.set(old.token, { status, code });
+      writeRecord({ version: 1, groups: { g1: { grants: ['github1'], session: old } } });
+      const controller = new AbortController();
+      const lease = await provider.sessions.ensure(groupInput('g1'), controller.signal);
+      controller.abort();
+      expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ services: ['anthropic1', 'github1'] }));
+      expect(readRecord().groups.g1.session).toEqual({ id: 'sess1', token: 'oc_agent_tok1', vaultId: 'vault1' });
+      expect(readRecord().groups.g1.grants).toEqual(['github1']);
+      expect(lease.contribution.env!.HTTPS_PROXY).toContain('oc_agent_tok1');
+    },
+  );
+
+  it('fails the spawn for a paused session and never starts another', async () => {
+    const old = liveSession('g1', 'sessP');
+    api.tokenErrors.set(old.token, { status: 403, code: 'session_paused' });
+    writeRecord({ version: 1, groups: { g1: { grants: [], session: old } } });
+    await expect(provider.sessions.ensure(groupInput('g1'), new AbortController().signal)).rejects.toThrow(
+      /paused this agent group's session \(sessP\)/,
+    );
+    expect(api.create).not.toHaveBeenCalled();
+    expect(readRecord().groups.g1.session).toEqual(old);
+  });
+
+  it('rethrows an unreachable or failing API without replacing the session', async () => {
+    const old = liveSession('g1', 'sessE');
+    api.tokenErrors.set(old.token, { status: 500, code: 'internal' });
+    writeRecord({ version: 1, groups: { g1: { grants: [], session: old } } });
+    await expect(provider.sessions.ensure(groupInput('g1'), new AbortController().signal)).rejects.toThrow('500');
+    expect(api.create).not.toHaveBeenCalled();
+  });
+
+  it('never starts a session for a surviving container', async () => {
+    const adopt = groupInput('g1', { disposition: 'adopt', provider: undefined });
+    await expect(provider.sessions.ensure(adopt, new AbortController().signal)).rejects.toThrow(
+      'no recorded OneCLI session to adopt',
+    );
+    const old = liveSession('g1', 'sessO');
+    api.tokenErrors.set(old.token, { status: 410, code: 'session_over' });
+    writeRecord({ version: 1, groups: { g1: { grants: [], session: old } } });
+    await expect(provider.sessions.ensure(adopt, new AbortController().signal)).rejects.toThrow(
+      'is over; the surviving container cannot use a new one',
+    );
+    expect(api.create).not.toHaveBeenCalled();
+  });
+
+  it('adopts a live recorded session without touching its services', async () => {
+    const session = liveSession('g1', 'sessL');
+    writeRecord({ version: 1, groups: { g1: { grants: [], session } } });
+    const controller = new AbortController();
+    await provider.sessions.ensure(groupInput('g1', { disposition: 'adopt', provider: undefined }), controller.signal);
+    controller.abort();
+    expect(api.create).not.toHaveBeenCalled();
+    expect(api.get).not.toHaveBeenCalled();
+    expect(api.addService).not.toHaveBeenCalled();
+  });
+
+  it('starts without granted services that left the vault, and says so', async () => {
+    writeRecord({ version: 1, groups: { g1: { grants: ['gone1', 'github1'] } } });
+    const controller = new AbortController();
+    await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ services: ['anthropic1', 'github1'] }));
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('no longer in its OneCLI vault'), {
+      agentGroupId: 'g1',
+      missing: 1,
+    });
+  });
+
+  it('never gives a new group a key or app it was not granted', async () => {
+    const controller = new AbortController();
+    await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    expect(api.create.mock.calls[0][0].services).toEqual(['anthropic1']);
+  });
+
+  it('adds the recorded model key a live session lacks (provider switch, interrupted setup), and nothing else', async () => {
+    addService('openai1', 'Codex', 'openai', 'chatgpt.com');
+    writeProviders({ claude: ['anthropic1'], codex: ['openai1'] });
+    const session = liveSession('g1', 'sessS', ['anthropic1', 'github1']);
+    writeRecord({ version: 1, groups: { g1: { grants: ['github1'], session } } });
+    const controller = new AbortController();
+    await provider.sessions.ensure(groupInput('g1', { provider: 'codex' }), controller.signal);
+    controller.abort();
+    expect(api.addService).toHaveBeenCalledTimes(1);
+    expect(api.addService).toHaveBeenCalledWith('sessS', 'openai1');
+    expect(api.sessions.get('sessS')!.services).toEqual(['anthropic1', 'github1', 'openai1']);
+  });
+
+  it('fails the spawn, naming the provider, when the model key cannot be added', async () => {
+    const session = liveSession('g1', 'sessF', []);
+    writeRecord({ version: 1, groups: { g1: { grants: [], session } } });
+    api.addService.mockRejectedValueOnce(new Error('boom'));
+    await expect(provider.sessions.ensure(groupInput('g1'), new AbortController().signal)).rejects.toThrow(
+      'could not give the claude model credential to agent group g1 (boom); the next spawn retries',
+    );
+  });
+
+  it('concurrent spawns for one group share one session start and one credential check', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const create = api.create.getMockImplementation()!;
+    api.create.mockImplementationOnce(async (input) => {
+      await gate;
+      return create(input);
+    });
+    const controllers = [new AbortController(), new AbortController(), new AbortController()];
+    const spawns = controllers.map((c) => provider.sessions.ensure(groupInput('g1'), c.signal));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    const leases = await Promise.all(spawns);
+    controllers.forEach((c) => c.abort());
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.get).toHaveBeenCalledTimes(1);
+    expect(new Set(leases.map((l) => l.contribution.env!.HTTPS_PROXY)).size).toBe(1);
+  });
+
+  it('a failed start fails every concurrent spawn for the group, and the next spawn tries again', async () => {
+    api.create.mockRejectedValueOnce(new Error('vault gone'));
+    const spawns = [1, 2].map(() => provider.sessions.ensure(groupInput('g1'), new AbortController().signal));
+    for (const spawn of spawns) await expect(spawn).rejects.toThrow('vault gone');
+    const controller = new AbortController();
+    await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    expect(api.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses a session another spawn recorded while this one waited for the lock', async () => {
+    const old = liveSession('g1', 'sessOld');
+    api.tokenErrors.set(old.token, { status: 410, code: 'session_over' });
+    writeRecord({ version: 1, groups: { g1: { grants: [], session: old } } });
+    // The other spawn's session lands in the record after this one read it, before it takes the lock.
+    const fresh = liveSession('g1', 'sessNew', ['anthropic1']);
+    api.sandbox.mockImplementationOnce(async () => {
+      writeRecord({ version: 1, groups: { g1: { grants: [], session: fresh } } });
+      throw await apiError(410, 'session_over');
+    });
+    const controller = new AbortController();
+    const lease = await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    expect(api.create).not.toHaveBeenCalled();
+    expect(lease.contribution.env!.HTTPS_PROXY).toContain('oc_agent_sessNew');
+  });
+
+  it('refuses to start a second session when the record cannot be read', async () => {
+    fs.mkdirSync(path.dirname(recordFile()), { recursive: true });
+    fs.writeFileSync(recordFile(), '{"version":2}');
+    await expect(provider.sessions.ensure(groupInput('g1'), new AbortController().signal)).rejects.toThrow(
+      'must map agent group ids',
+    );
+    expect(api.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('model credentials', () => {
+  it('adopts the key NanoClaw saved by name once, for an install with no record, then records it', async () => {
+    addService('anthropic1', 'Anthropic', 'anthropic', 'api.anthropic.com');
+    addService('other', 'Personal key', 'anthropic', 'api.anthropic.com');
+    const ids = await adapter.providerServiceIds(
+      new (await import('@onecli-sh/sdk')).OneCLI({}),
+      'vault1',
+      'claude',
+      'g1',
+      DATA,
+    );
+    expect(ids).toEqual(['anthropic1']);
+    expect(JSON.parse(fs.readFileSync(path.join(DATA, 'onecli', 'provider-credentials.json'), 'utf8'))).toEqual({
+      providers: { claude: ['anthropic1'] },
+      matched: ['claude'],
+    });
+  });
+
+  it('returns only recorded ids still in the vault, and names the login when an unrecorded model key exists', async () => {
+    addService('stray', 'Old Claude key', 'anthropic', 'api.anthropic.com');
+    writeProviders({ claude: ['deleted1'] });
+    const client = new (await import('@onecli-sh/sdk')).OneCLI({});
+    expect(await adapter.providerServiceIds(client, 'vault1', 'claude', 'g1', DATA)).toEqual([]);
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('--step gateway-auth claude'), {
+      agentGroupId: 'g1',
+      provider: 'claude',
+      unrecorded: ['Old Claude key'],
+    });
+  });
+
+  it('warns without failing when the provider has no key at all (keyless endpoints)', async () => {
+    const client = new (await import('@onecli-sh/sdk')).OneCLI({});
+    expect(await adapter.providerServiceIds(client, 'vault1', 'ollama', 'g1', DATA)).toEqual([]);
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('No model credential recorded'), {
+      agentGroupId: 'g1',
+      provider: 'ollama',
+    });
+  });
+
+  it('uses a name match for this spawn only while the record lock is held, naming the lock', async () => {
+    addService('anthropic1', 'Anthropic', 'anthropic', 'api.anthropic.com');
+    fs.mkdirSync(path.join(DATA, 'onecli'), { recursive: true });
+    const lock = path.join(DATA, 'onecli', 'provider-credentials.json.lock');
+    fs.writeFileSync(lock, 'elsewhere 1');
+    const client = new (await import('@onecli-sh/sdk')).OneCLI({});
+    expect(await adapter.providerServiceIds(client, 'vault1', 'claude', 'g1', DATA)).toEqual(['anthropic1']);
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('for this spawn only'), {
+      agentGroupId: 'g1',
+      provider: 'claude',
+      lock,
+    });
+    expect(fs.existsSync(path.join(DATA, 'onecli', 'provider-credentials.json'))).toBe(false);
+  });
+
+  it('maps services to the record shape: app as type, generic for a plain key, first host', async () => {
+    addService('k1', 'Tavily', null, 'api.tavily.com');
+    addService('a1', 'GitHub', 'github', 'api.github.com');
+    addService('x1', 'Elsewhere', null, 'x.com', 'vault2');
+    const client = new (await import('@onecli-sh/sdk')).OneCLI({});
+    expect(await adapter.vaultServices(client, 'vault1')).toEqual([
+      { id: 'k1', name: 'Tavily', type: 'generic', hostPattern: 'api.tavily.com' },
+      { id: 'a1', name: 'GitHub', type: 'github', hostPattern: 'api.github.com' },
+    ]);
+  });
+});
+
+describe('health', () => {
+  async function twoLeases() {
+    addService('anthropic1', 'Anthropic', 'anthropic', 'api.anthropic.com');
+    writeProviders({ claude: ['anthropic1'] });
+    const controllers = [new AbortController(), new AbortController()];
+    const leases = [
+      await provider.sessions.ensure(groupInput('g1'), controllers[0].signal),
+      await provider.sessions.ensure(groupInput('g2'), controllers[1].signal),
+    ];
+    const reports = [vi.fn(), vi.fn()];
+    leases.forEach((lease, i) => lease.onUnavailable?.(reports[i]));
+    return { controllers, reports };
+  }
+
+  it('marks every lease unavailable when the API stops answering, and stops probing', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { controllers, reports } = await twoLeases();
+    expect(vi.getTimerCount()).toBe(1);
+    fetchRoutes['/v1/health'] = () => {
+      throw new Error('offline');
+    };
+    await vi.advanceTimersByTimeAsync(5_000);
+    for (const report of reports) expect(report).toHaveBeenCalledWith('OneCLI gateway unavailable');
+    expect(vi.getTimerCount()).toBe(0);
+    controllers.forEach((c) => c.abort());
+  });
+
+  it('stops only the leases whose session ended or was paused', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { controllers, reports } = await twoLeases();
+    api.tokenErrors.set('oc_agent_tok1', { status: 410, code: 'session_over' });
+    api.tokenErrors.set('oc_agent_tok2', { status: 503, code: 'unavailable' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(reports[0]).toHaveBeenCalledWith('OneCLI agent session ended');
+    expect(reports[1]).not.toHaveBeenCalled();
+    api.tokenErrors.set('oc_agent_tok2', { status: 403, code: 'session_paused' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(reports[1]).toHaveBeenCalledWith('OneCLI agent session paused');
+    // Each lease hears it once.
+    expect(reports[0]).toHaveBeenCalledTimes(1);
+    controllers.forEach((c) => c.abort());
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('tells a late listener the lease is already unavailable', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const controller = new AbortController();
+    const lease = await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    api.tokenErrors.set('oc_agent_tok1', { status: 410, code: 'session_over' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    const late = vi.fn();
+    lease.onUnavailable?.(late);
+    expect(late).toHaveBeenCalledWith('OneCLI agent session ended');
+    controller.abort();
+  });
+});
+
+describe('approvals', () => {
+  const approval = (id: string, sessionId: string | null, overrides: Partial<Approval> = {}): Approval => ({
+    id,
+    app: null,
+    createdAt: '2026-12-13T10:00:00.000Z',
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    request: { action: null, details: [], host: 'api.example.com:443', method: 'POST', path: '/v1/send?x=1' },
+    serviceId: null,
+    sessionId,
+    sessionName: 'Group g1',
+    status: 'pending',
+    tool: null,
+    vaultId: 'vault1',
+    ...overrides,
+  });
+  const scope = { ownsAgentGroup: vi.fn(async (id: string) => id === 'g1') };
+
+  beforeEach(() => {
+    scope.ownsAgentGroup.mockImplementation(async (id: string) => id === 'g1');
+    writeRecord({
+      version: 1,
+      groups: {
+        g1: { grants: [], session: { id: 'sess1', token: 'oc_agent_1', vaultId: 'vault1' } },
+        g2: { grants: [], session: { id: 'sess2', token: 'oc_agent_2', vaultId: 'vault2' } },
+      },
+    });
+  });
+
+  it('requires the installation scope', async () => {
+    await expect(provider.approvals.subscribe(vi.fn(), new AbortController().signal)).rejects.toThrow(
+      'requires installation ownership scope',
+    );
+  });
+
+  it('rejects when the first poll fails, so core reconnects', async () => {
+    api.list.mockRejectedValueOnce(await apiError(403, 'forbidden'));
+    await expect(provider.approvals.subscribe(vi.fn(), new AbortController().signal, undefined, scope)).rejects.toThrow(
+      '403',
+    );
+  });
+
+  it('polls each vault its sessions use, answers only its own owned sessions, once each', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    api.list.mockImplementation(async ({ vault }: { vault: string }) => ({
+      data:
+        vault === 'vault1'
+          ? [approval('a1', 'sess1'), approval('foreign', 'sessX'), approval('person', null)]
+          : [approval('a2', 'sess2', { vaultId: 'vault2' })],
+      truncated: false,
+    }));
     const decide = vi.fn(async (_request: GatewayApprovalRequest) => 'approve' as const);
     const controller = new AbortController();
-    const subscription = subscribe(decide, controller.signal);
-    await vi.waitFor(() => expect(sdk.manualApproval).toBeTypeOf('function'));
-    const createdAt = new Date(Date.now() + 1_000).toISOString();
-
-    await expect(
-      sdk.manualApproval!({
-        id: 'native-1',
-        createdAt,
-        expiresAt: new Date(Date.now() + 30_000).toISOString(),
-        method: 'POST',
-        host: 'api.example.test',
-        path: '/resource',
-        bodyPreview: '{"safe":"preview","mention":"<@U123>"}',
-        agent: { name: 'Group <@U123>', externalId: 'g1' },
-      }),
-    ).resolves.toBe('approve');
-    expect(decide).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: 'native-1',
-        trigger: 'policy',
-        destination: { host: 'api.example.test', method: 'POST' },
-        agentGroupId: 'g1',
-        createdAt,
-        title: 'Credentials Request',
-        audit: { method: 'POST', host: 'api.example.test', path: '/resource' },
-      }),
-    );
-    expect(decide.mock.calls[0][0].question).not.toContain('<@U123>');
-
-    await expect(
-      sdk.manualApproval!({
-        id: 'stale',
-        createdAt: new Date(0).toISOString(),
-        method: 'GET',
-        host: 'api.example.test',
-        path: '/',
-        agent: { name: 'Group One', externalId: 'g1' },
-      }),
-    ).resolves.toBe('deny');
+    const subscription = provider.approvals.subscribe(decide, controller.signal, undefined, scope);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(api.list).toHaveBeenCalledWith({ vault: 'vault1' });
+    expect(api.list).toHaveBeenCalledWith({ vault: 'vault2' });
+    expect(api.list).toHaveBeenCalledTimes(4);
+    // g2's session is in the record but core says the group is not this install's.
+    expect(scope.ownsAgentGroup).toHaveBeenCalledWith('g2');
     expect(decide).toHaveBeenCalledTimes(1);
-
+    expect(decide.mock.calls[0][0]).toMatchObject({
+      id: 'a1',
+      agentGroupId: 'g1',
+      destination: { host: 'api.example.com' },
+    });
+    expect(api.decide).toHaveBeenCalledTimes(1);
+    expect(api.decide).toHaveBeenCalledWith('a1', { vault: 'vault1', decision: 'approve' });
     controller.abort();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(subscription).resolves.toBeUndefined();
+  });
+
+  /** Rejections nobody awaited while `run` ran (the adapter's fire-and-forget `answer`). */
+  async function unhandledDuring(run: () => Promise<void>): Promise<unknown[]> {
+    const seen: unknown[] = [];
+    const onRejection = (reason: unknown) => seen.push(reason);
+    process.on('unhandledRejection', onRejection);
+    try {
+      await run();
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.off('unhandledRejection', onRejection);
+    }
+    return seen;
+  }
+
+  it('decides nothing when ownership cannot be read', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    scope.ownsAgentGroup.mockRejectedValue(new Error('db down'));
+    api.list.mockResolvedValue({ data: [approval('a1', 'sess1')], truncated: false });
+    const decide = vi.fn(async () => 'approve' as const);
+    const controller = new AbortController();
+    await unhandledDuring(async () => {
+      const subscription = provider.approvals.subscribe(decide, controller.signal, undefined, scope);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(decide).not.toHaveBeenCalled();
+      expect(api.decide).not.toHaveBeenCalled();
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await subscription;
+    });
+  });
+
+  it('a rejected ownership read leaks no unhandled rejection and asks again on the next poll', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    scope.ownsAgentGroup.mockRejectedValueOnce(new Error('db down'));
+    api.list.mockImplementation(async ({ vault }: { vault: string }) => ({
+      data: vault === 'vault1' ? [approval('a1', 'sess1')] : [],
+      truncated: false,
+    }));
+    const decide = vi.fn(async () => 'approve' as const);
+    const controller = new AbortController();
+    const leaked = await unhandledDuring(async () => {
+      const subscription = provider.approvals.subscribe(decide, controller.signal, undefined, scope);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(decide).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(decide).toHaveBeenCalledTimes(1);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await subscription;
+    });
+    expect(leaked).toEqual([]);
+  });
+
+  it('denies when the card fails, leaves an unavailable card unanswered, and ignores a call answered elsewhere', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    api.list.mockResolvedValue({
+      data: [approval('fails', 'sess1'), approval('unavailable', 'sess1'), approval('gone', 'sess1')],
+      truncated: false,
+    });
+    api.decide.mockImplementation(async (id: string) => {
+      if (id === 'gone') throw await apiError(409, 'conflict');
+      return {};
+    });
+    const decide = vi.fn(async (request: GatewayApprovalRequest) => {
+      if (request.id === 'fails') throw new Error('card broke');
+      return request.id === 'unavailable' ? ('unavailable' as const) : ('deny' as const);
+    });
+    const controller = new AbortController();
+    const subscription = provider.approvals.subscribe(decide, controller.signal, undefined, scope);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.decide.mock.calls).toEqual([
+      ['fails', { vault: 'vault1', decision: 'deny' }],
+      ['gone', { vault: 'vault1', decision: 'deny' }],
+    ]);
+    expect(log.error).toHaveBeenCalledWith('OneCLI approval translation failed closed', expect.anything());
+    expect(log.error).not.toHaveBeenCalledWith('OneCLI approval decision failed', expect.anything());
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(2_000);
     await subscription;
-    expect(sdk.stopApproval).toHaveBeenCalledOnce();
+  });
+
+  it('keeps polling after a later poll fails', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    api.list
+      .mockResolvedValueOnce({ data: [], truncated: false })
+      .mockResolvedValueOnce({ data: [], truncated: false })
+      .mockRejectedValueOnce(new Error('blip'));
+    const controller = new AbortController();
+    const subscription = provider.approvals.subscribe(vi.fn(), controller.signal, undefined, scope);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(log.warn).toHaveBeenCalledWith('OneCLI held-call poll failed; retrying', expect.anything());
+    expect(api.list.mock.calls.length).toBeGreaterThanOrEqual(4);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(subscription).resolves.toBeUndefined();
+  });
+
+  it('translates a held call into a card: host without :443, path without its query, escaped text', () => {
+    const request = adapter.toGatewayApprovalRequest(
+      approval('a1', 'sess1', {
+        sessionName: 'evil`*name*`',
+        request: {
+          action: 'Send an email',
+          details: [
+            { label: 'To', text: 'a@example.com' },
+            { label: 'Body', text: 'line1\n<script>' },
+          ],
+          host: 'gmail.googleapis.com:443',
+          method: 'POST',
+          path: '/send?token=x',
+        },
+      }),
+      'g1',
+    );
+    expect(request).toMatchObject({
+      id: 'a1',
+      trigger: 'policy',
+      destination: { host: 'gmail.googleapis.com', method: 'POST' },
+      agentGroupId: 'g1',
+      createdAt: '2026-12-13T10:00:00.000Z',
+      title: 'OneCLI approval',
+      audit: { method: 'POST', host: 'gmail.googleapis.com', path: '/send?token=x' },
+    });
+    expect(request.summary).toMatchObject({
+      agent: 'evil`*name*`',
+      action: 'Send an email',
+      details: [
+        { label: 'To', value: 'a@example.com' },
+        { label: 'Body', value: 'line1\n<script>' },
+      ],
+    });
+    expect(request.question).toContain('*Agent:* `evil__name__`');
+    expect(request.question).toContain('*Body:*\n```\nline1\n_script_\n```');
+    expect(request.question).not.toContain('<script>');
+  });
+
+  it('shows the method and path in the card when the call has no details, and falls back to the group id', () => {
+    const request = adapter.toGatewayApprovalRequest(
+      approval('a1', 'sess1', { sessionName: null, expiresAt: null }),
+      'g1',
+    );
+    expect(request.question).toBe('*Agent:* `g1`\n`POST api.example.com/v1/send`');
+    expect(request).not.toHaveProperty('expiresAt');
   });
 });
 
@@ -910,146 +1016,54 @@ const compatibilityFixtures = JSON.parse(fs.readFileSync('gateway-compat/onecli-
   summary: { action: string; details: { label: string; value: string }[] };
 }[];
 
-it.each(compatibilityFixtures)('preserves native OneCLI approval content: $name', async (fixture) => {
-  const decide = vi.fn(async (_request: GatewayApprovalRequest) => 'deny' as const);
-  const controller = new AbortController();
-  const subscription = subscribe(decide, controller.signal);
-  await vi.waitFor(() => expect(sdk.manualApproval).toBeTypeOf('function'));
-  await sdk.manualApproval!({
-    id: 'native-fixture',
-    createdAt: new Date(Date.now() + 1000).toISOString(),
-    expiresAt: new Date(Date.now() + 30000).toISOString(),
-    ...fixture.request,
-    summary: fixture.summary,
-    agent: { name: 'Nano', externalId: 'g1' },
-  });
-  expect(decide.mock.calls[0][0].summary).toEqual({
+it.each(compatibilityFixtures)('keeps OneCLI held-call content on the card: $name', (fixture) => {
+  const request = adapter.toGatewayApprovalRequest(
+    {
+      id: 'native-fixture',
+      app: null,
+      createdAt: null,
+      expiresAt: null,
+      request: {
+        ...fixture.request,
+        action: fixture.summary.action,
+        details: fixture.summary.details.map(({ label, value }) => ({ label, text: value })),
+      },
+      serviceId: null,
+      sessionId: 'sess1',
+      sessionName: 'Nano',
+      status: 'pending',
+      tool: null,
+      vaultId: 'vault1',
+    },
+    'g1',
+  );
+  expect(request.summary).toEqual({
     agent: 'Nano',
     action: fixture.summary.action,
     details: fixture.summary.details,
-    resource: `${fixture.request.method} ${fixture.request.host}${fixture.request.path}`,
+    resource: `${fixture.request.method} ${fixture.request.host}${fixture.request.path.split(/[?#]/, 1)[0]}`,
     reason: 'The gateway policy requires human approval for this request.',
   });
-  controller.abort();
-  await subscription;
 });
 
-const UNKNOWN_ROUTE_404 = {
-  error: {
-    message:
-      'Unrecognized request URL (GET: /v1/agents/oc-g1/grants). Please see https://onecli.sh/docs/api-reference for available endpoints.',
-    type: 'invalid_request_error',
-  },
-};
-const AGENT_NOT_FOUND_404 = { error: { message: 'Agent not found.', type: 'not_found_error' } };
-const DEFAULT_VAULT = [
-  { id: 'sec-model', name: 'Anthropic' },
-  { id: 'sec-codex', name: 'Codex' },
-  { id: 'sec-vercel', name: 'Vercel API Token' },
-  { id: 'sec-dial', name: 'Dial' },
-];
-
-/** Writes a record; providers listed in `matched` (default: all of them) are past their one-time name match. */
-function writeRecord(dataDir: string, providers: Record<string, string[]>, matched = Object.keys(providers)): void {
-  fs.mkdirSync(path.join(dataDir, 'onecli'), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(dataDir, 'onecli', 'provider-credentials.json'), JSON.stringify({ providers, matched }));
-}
-
-function readRecord(dataDir: string): unknown {
-  return JSON.parse(fs.readFileSync(path.join(dataDir, 'onecli', 'provider-credentials.json'), 'utf8'));
-}
-
-function fakeGateway(
-  opts: {
-    grantsStatus?: number;
-    grantsBody?: unknown;
-    putStatus?: number;
-    putDelayMs?: number;
-    /** Secret ids the group's agent (oc-g1) already holds. */
-    held?: string[];
-    vault?: Array<{ id: string; name: string; type?: string; hostPattern?: string }>;
-  } = {},
-) {
-  const calls: string[] = [];
-  let auth: string | undefined;
-  const json = (body: unknown, status = 200) =>
-    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-    const { pathname } = new URL(String(url));
-    const method = init?.method ?? 'GET';
-    auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
-    calls.push(`${method} ${pathname}`);
-    if (pathname === '/v1/agents')
-      return json([
-        { id: 'oc-default', identifier: 'default', isDefault: true },
-        { id: 'oc-g1', identifier: 'g1' },
-      ]);
-    if (pathname === '/v1/agents/oc-g1/grants')
-      return json(
-        opts.grantsBody ?? {
-          mode: 'grants',
-          connections: [],
-          secrets: (opts.held ?? []).map((secretId) => ({ secretId })),
-        },
-        opts.grantsStatus,
-      );
-    if (pathname === '/v1/secrets') return json(opts.vault ?? DEFAULT_VAULT);
-    if (method === 'PUT') {
-      if (opts.putDelayMs) await new Promise((r) => setTimeout(r, opts.putDelayMs));
-      calls.push(`done ${pathname}`);
-      return json({}, opts.putStatus);
+describe('connections', () => {
+  it('hands off to the dashboard only when its address is configured', async () => {
+    const result = await provider.connections!.connect({ agentGroupId: 'g1', host: 'api.github.com' });
+    expect(result).toMatchObject({ status: 'unsupported' });
+    process.env.ONECLI_CONSOLE_URL = 'http://dashboard.test';
+    try {
+      expect(await provider.connections!.connect({ agentGroupId: 'g1', host: 'api.github.com' })).toMatchObject({
+        status: 'action_required',
+        action: 'operator_console',
+        connect_url: 'http://dashboard.test',
+      });
+    } finally {
+      delete process.env.ONECLI_CONSOLE_URL;
     }
-    return json({ error: 'unexpected' }, 500);
-  }) as typeof fetch;
-  return {
-    calls,
-    fetch: fetchImpl,
-    get auth() {
-      return auth;
-    },
-  };
-}
+  });
 
-/** A gateway whose agents and grants change as the adapter creates and attaches. */
-function statefulGateway(opts: { vault: string[]; failPuts?: number }) {
-  const agents = new Map<string, { id: string; identifier: string; secrets: Set<string> }>();
-  let failPuts = opts.failPuts ?? 0;
-  let deletes = 0;
-  const json = (body: unknown, status = 200) =>
-    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-    const { pathname } = new URL(String(url));
-    const method = init?.method ?? 'GET';
-    if (method === 'DELETE') deletes += 1;
-    if (pathname === '/v1/agents' && method === 'GET')
-      return json([...agents.values()].map((a) => ({ id: a.id, identifier: a.identifier })));
-    if (pathname === '/v1/secrets') return json(opts.vault.map((id) => ({ id, name: id })));
-    const m = /^\/v1\/agents\/([^/]+)\/grants(?:\/secrets\/([^/]+))?$/.exec(pathname);
-    const agent = m ? agents.get(decodeURIComponent(m[1])) : undefined;
-    if (!agent) return json({ error: { message: 'Agent not found.', type: 'not_found_error' } }, 404);
-    if (!m![2] && method === 'GET')
-      return json({ mode: 'grants', connections: [], secrets: [...agent.secrets].map((secretId) => ({ secretId })) });
-    if (m![2] && method === 'PUT') {
-      if (failPuts > 0) {
-        failPuts -= 1;
-        return json({ error: 'unavailable' }, 503);
-      }
-      agent.secrets.add(decodeURIComponent(m![2]));
-      return json({});
-    }
-    return json({ error: 'unexpected' }, 500);
-  }) as typeof fetch;
-  return {
-    fetch: fetchImpl,
-    ensureAgent: async ({ identifier }: { identifier: string }) => {
-      const id = `oc-${identifier}`;
-      if (agents.has(id)) return { created: false };
-      agents.set(id, { identifier, id, secrets: new Set<string>() });
-      return { created: true };
-    },
-    held: (identifier: string) => [...(agents.get(`oc-${identifier}`)?.secrets ?? [])].sort(),
-    get deletes() {
-      return deletes;
-    },
-  };
-}
+  it('registers the agent skill and the legacy approval action', () => {
+    expect(provider.agentSkills).toEqual(['onecli-gateway']);
+    expect(provider.approvals.legacyActions).toEqual(['onecli_credential']);
+  });
+});

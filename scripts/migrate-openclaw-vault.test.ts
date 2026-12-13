@@ -1,6 +1,7 @@
 // /migrate-from-openclaw's vault step: the SKILL.md block runs under each
-// shell against a stub `onecli`, so the assertions see exactly what it passes
-// and prints. The key must reach OneCLI only through a private file.
+// shell against a stub `pnpm` (standing in for the add-onecli wrapper), so the
+// assertions see exactly what it passes and prints. The key must reach OneCLI
+// only on standard input, never in an argument.
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -23,13 +24,12 @@ beforeEach(() => {
     JSON.stringify({ profiles: { 'anthropic:default': { key: KEY } } }),
   );
   fs.writeFileSync(
-    path.join(root, 'bin', 'onecli'),
+    path.join(root, 'bin', 'pnpm'),
     `#!/usr/bin/env bash
 echo "$*" > "$ROOT/argv"
-p=""; f=""; for a in "$@"; do [ "$p" = --file ] && f="$a"; p="$a"; done
-cat "$f" > "$ROOT/key-seen"; dirname "$f" > "$ROOT/key-dir"
-[ -z "$FAIL_CREATE" ] || { echo "{\\"error\\":\\"rejected $(cat "$f")\\"}" >&2; exit 1; }
-echo '{"id":"sec-new"}'
+cat > "$ROOT/key-seen"
+[ -z "$FAIL_CREATE" ] || { echo "{\\"error\\":\\"rejected $(cat "$ROOT/key-seen")\\"}" >&2; exit 1; }
+echo '{"id":"svc-new"}'
 `,
     { mode: 0o755 },
   );
@@ -40,7 +40,7 @@ function run(shell: string, prefix = '') {
   const script = BLOCK.replace(
     `'<path to the key>' <source file>`,
     `'.profiles["anthropic:default"].key' "$ROOT/auth-profiles.json"`,
-  );
+  ).replace('D=$(mktemp -d) || exit 1', 'D=$(mktemp -d) || exit 1; echo "$D" > "$ROOT/key-dir"');
   const r = spawnSync(shell, ['-c', prefix + script], {
     env: { ...process.env, PATH: `${path.join(root, 'bin')}:${process.env.PATH}`, ROOT: root },
     encoding: 'utf8',
@@ -49,12 +49,13 @@ function run(shell: string, prefix = '') {
   return { ...r, read };
 }
 
-it.each(shells)('saves the key from a private temp file and removes it (%s)', (shell) => {
+it.each(shells)('saves the key as an Anthropic LLM key on standard input, then removes the file (%s)', (shell) => {
   const { status, read } = run(shell);
   expect(status).toBe(0);
   expect(read('argv')).toBe(
-    `secrets create --name Anthropic --type anthropic --file ${read('key-dir')}/key --host-pattern api.anthropic.com`,
+    'exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services add --provider anthropic --name Anthropic',
   );
+  expect(read('argv')).not.toContain(KEY);
   expect(read('key-seen')).toBe(KEY);
   expect(fs.existsSync(read('key-dir'))).toBe(false);
 });
@@ -65,4 +66,9 @@ it.each(shells)('a failed save prints no key and removes it, even under set -e (
   expect(stdout + stderr).not.toContain(KEY);
   expect(stderr).toContain('OneCLI did not save the key');
   expect(fs.existsSync(read('key-dir'))).toBe(false);
+});
+
+it('grants a plugin key to the groups that use it, and never names the 1.x secrets commands', () => {
+  expect(DOC).toContain('grant.ts add OpenAI --group <agent-group-id>');
+  expect(DOC).not.toMatch(/onecli secrets|--host-pattern|init-onecli/);
 });

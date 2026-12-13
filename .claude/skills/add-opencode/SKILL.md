@@ -236,8 +236,8 @@ ncl groups restart --id <group-id>
 ```
 
 Send a message and verify a reply, then send a second message to check session
-continuation. The test requires a reachable backend and the correct gateway
-secret grant. No provider is switched by the install steps alone. If memory
+continuation. The test requires a reachable backend and the model key in the
+gateway (with OneCLI, given to the group's agent session). No provider is switched by the install steps alone. If memory
 needs to move from another provider, follow `/migrate-memory` before switching.
 
 ## Recover a ChatGPT login
