@@ -77,51 +77,25 @@ If you use `/add-dial-tool`: Dial spends money and reaches real people. The grou
 
 ### Step 4. Install OneCLI 3
 
-OneCLI 3.3.1 cannot move a 1.x database by itself: its database migration stops with `services_agent_sessions: ... this database was never moved to the 3.0 vault model` and leaves no OneCLI running. Go through OneCLI 3.1.0, which can, then to the pin. Run these on the OneCLI host, one at a time, and read each result before the next.
+On the OneCLI host, install the pin:
 
-The installer takes its version from the `sh` side of the pipe. `ONECLI_VERSION=3.1.0 curl … | sh` gives the version to `curl` instead, and installs the newest release.
+```bash
+curl --proto '=https' -fsSL https://onecli.sh/install | ONECLI_VERSION=<onecli-gateway pin from .claude/skills/add-onecli/versions.json> sh
+```
 
-1. Install 3.1.0:
+The installer takes its version from the `sh` side of the pipe. `ONECLI_VERSION=3.3.1 curl … | sh` gives the version to `curl` instead, and installs the newest release.
 
-   ```bash
-   curl --proto '=https' -fsSL https://onecli.sh/install | ONECLI_VERSION=3.1.0 sh
-   ```
+It replaces the 1.x container and keeps the database and data volumes. A 1.x database needs a one-time move to vaults that only OneCLI 3.1.0 makes, so the installer runs 3.1.0 and its vault move first (`Moving it to vaults with 3.1.0 first...`, then `Vaults moved.`), gives the gateway the certificate files 1.x wrote, and then installs the pin. A warning that the gateway cache flush did not reach the gateway is expected during the move. It must end with `OneCLI is running!` and exit 0.
 
-   It replaces the 1.x container, keeps the database and data volumes, and runs 3.1.0's migrations. It may end with `container onecli-gateway is unhealthy` (exit 1): the 3.x gateway cannot read the certificate key 1.x wrote, and item 3 below fixes that. Continue when `docker ps` shows `onecli-api` healthy. If the migrations container failed (`docker logs onecli-migrations`), stop and [roll back](#rolling-back).
+If it stops with `The vault move did not finish`, the lines above that error say what the move refused, with ids only, and OneCLI is stopped: [roll back](#rolling-back), and open an issue with that output.
 
-2. Preview the move, then make it:
+Then save the pin in `~/.onecli/.env`. Docker Compose reads it on every later command there, and the installer does not save it: a 1.x install still has `ONECLI_VERSION=1.45.0` there, which the 3.x compose file cannot pull. This keeps the file's other settings and its permissions, and stops without touching the file when the value is not a version:
 
-   ```bash
-   docker exec onecli-api node apps/api-server/dist/vault-move.mjs
-   docker exec onecli-api node apps/api-server/dist/vault-move.mjs --apply
-   ```
+```bash
+cd ~/.onecli && (umask 077 && P=<onecli-gateway pin from .claude/skills/add-onecli/versions.json> && { printf '%s\n' "$P" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || { echo "Not saved: '$P' is not a version like 3.3.1" >&2; exit 1; }; } && touch .env && { grep -v '^[[:space:]]*ONECLI_VERSION[[:space:]]*=' .env; echo "ONECLI_VERSION=$P"; } > .env.new && cat .env.new > .env && rm .env.new)
+```
 
-   The first command only prints the plan: for each workspace, the vault it becomes, how many agents and permissions it has, and how many permissions it sets to Ask. If it refuses a workspace, it prints why with ids only and changes nothing: stop, [roll back](#rolling-back), and open an issue with that output. The second command writes the plan. A warning that the gateway cache flush did not reach the gateway is expected while the gateway is down.
-
-3. Give the gateway its certificate files, and restart it:
-
-   ```bash
-   docker run --rm -v onecli_app-data:/d alpine chown -R 100:101 /d/gateway
-   docker restart onecli-gateway
-   ```
-
-   `docker ps` must show `onecli-gateway` healthy within a minute.
-
-4. Install the pin:
-
-   ```bash
-   curl --proto '=https' -fsSL https://onecli.sh/install | ONECLI_VERSION=<onecli-gateway pin from .claude/skills/add-onecli/versions.json> sh
-   ```
-
-   It must end with `OneCLI is running!` and exit 0.
-
-5. Save the pin in `~/.onecli/.env`. Docker Compose reads it on every later command there, and the installer does not save it: a 1.x install still has `ONECLI_VERSION=1.45.0` there, which the 3.x compose file cannot pull. This keeps the file's other settings and its permissions, and stops without touching the file when the value is not a version:
-
-   ```bash
-   cd ~/.onecli && (umask 077 && P=<onecli-gateway pin from .claude/skills/add-onecli/versions.json> && { printf '%s\n' "$P" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || { echo "Not saved: '$P' is not a version like 3.3.1" >&2; exit 1; }; } && touch .env && { grep -v '^[[:space:]]*ONECLI_VERSION[[:space:]]*=' .env; echo "ONECLI_VERSION=$P"; } > .env.new && cat .env.new > .env && rm .env.new)
-   ```
-
-   Then `cd ~/.onecli && env -u ONECLI_VERSION docker compose config --images` must list `ghcr.io/onecli/onecli-api:<pin>` and its siblings, never `latest`.
+Then `cd ~/.onecli && env -u ONECLI_VERSION docker compose config --images` must list `ghcr.io/onecli/onecli-api:<pin>` and its siblings, never `latest`.
 
 ### Step 5. Run NanoClaw's setup again
 
@@ -184,7 +158,7 @@ Back up first, as in [step 3](#step-3-back-up) of section 2 (on OneCLI 3 the sam
 curl --proto '=https' -fsSL https://onecli.sh/install | ONECLI_VERSION=<onecli-gateway pin from .claude/skills/add-onecli/versions.json> sh
 ```
 
-The installer keeps `~/.onecli/.env` and the volumes, downloads its current compose file (the same file whatever version you pin) with that version's images, and runs the database migrations before the API starts. It must end with `OneCLI is running!`. Save the pin in `~/.onecli/.env` as in step 4, item 5 of section 2, then run `pnpm exec tsx .claude/skills/add-onecli/scripts/setup.ts` and restart NanoClaw.
+The installer keeps `~/.onecli/.env` and the volumes, downloads its current compose file (the same file whatever version you pin) with that version's images, and runs the database migrations before the API starts. It must end with `OneCLI is running!`. Save the pin in `~/.onecli/.env` as in step 4 of section 2, then run `pnpm exec tsx .claude/skills/add-onecli/scripts/setup.ts` and restart NanoClaw.
 
 To roll back, follow [Rolling back](#rolling-back) with `OLD` set to the 3.x version you upgraded from. Pinning the old version alone is not enough: a newer OneCLI can change the database and its compose file, and only the backup undoes that.
 
